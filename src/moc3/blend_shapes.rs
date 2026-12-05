@@ -31,6 +31,7 @@ const CONSTRAINT_VALUE_COUNTS: usize = 134;
 const CONSTRAINT_KEYS: usize = 135;
 const CONSTRAINT_WEIGHTS: usize = 136;
 const ROTATION_TARGETS: [usize; 3] = [146, 147, 148];
+const OFFSCREEN_TARGETS: [usize; 3] = [164, 165, 166];
 
 #[derive(Debug, Clone, PartialEq)]
 struct ParameterBinding {
@@ -63,6 +64,7 @@ pub(super) struct Moc3BlendShapes {
     warp_targets: Vec<Vec<usize>>,
     art_mesh_targets: Vec<Vec<usize>>,
     rotation_targets: Vec<Vec<usize>>,
+    offscreen_targets: Vec<Vec<usize>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -78,6 +80,16 @@ pub(super) struct EvaluatedBlendShapes<'a> {
 }
 
 impl Moc3BlendShapes {
+    pub(super) fn parameter_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.parameters
+            .iter()
+            .map(|binding| binding.parameter)
+            .chain(
+                self.constraints
+                    .iter()
+                    .filter_map(|constraint| constraint.parameter),
+            )
+    }
     pub(super) fn parse(
         bytes: &[u8],
         header: Moc3Header,
@@ -262,6 +274,12 @@ impl Moc3BlendShapes {
             counts.rotation_deformers(),
             counts.rotation_deformer_keyforms(),
         )?;
+        let offscreen_targets = targets(
+            OFFSCREEN_TARGETS,
+            counts.blend_shapes_offscreens(),
+            counts.offscreens(),
+            counts.offscreen_keyforms(),
+        )?;
         Ok(Self {
             parameters,
             keyforms,
@@ -272,6 +290,7 @@ impl Moc3BlendShapes {
             warp_targets,
             art_mesh_targets,
             rotation_targets,
+            offscreen_targets,
         })
     }
 
@@ -343,6 +362,13 @@ impl Moc3BlendShapes {
 }
 
 impl EvaluatedBlendShapes<'_> {
+    pub(super) fn for_each_offscreen_keyform(
+        &self,
+        target: usize,
+        apply: impl FnMut(usize, f32) -> Option<()>,
+    ) -> Option<()> {
+        self.for_each(&self.shapes.offscreen_targets, target, apply)
+    }
     pub(super) fn for_each_warp_keyform(
         &self,
         target: usize,

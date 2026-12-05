@@ -41,6 +41,9 @@ pub struct Moc3CountInfo {
     blend_shapes_parts: u32,
     blend_shapes_rotation_deformers: u32,
     blend_shapes_glue: u32,
+    offscreens: u32,
+    offscreen_keyforms: u32,
+    blend_shapes_offscreens: u32,
 }
 
 impl Moc3CountInfo {
@@ -94,6 +97,9 @@ impl Moc3CountInfo {
             blend_shapes_parts: if word_count > 32 { read(32) } else { 0 },
             blend_shapes_rotation_deformers: if word_count > 33 { read(33) } else { 0 },
             blend_shapes_glue: if word_count > 34 { read(34) } else { 0 },
+            offscreens: if word_count > 35 { read(35) } else { 0 },
+            offscreen_keyforms: if word_count > 36 { read(36) } else { 0 },
+            blend_shapes_offscreens: if word_count > 37 { read(37) } else { 0 },
         })
     }
 
@@ -235,6 +241,16 @@ impl Moc3CountInfo {
 
     pub fn blend_shapes_glue(&self) -> u32 {
         self.blend_shapes_glue
+    }
+
+    pub fn offscreens(&self) -> u32 {
+        self.offscreens
+    }
+    pub fn offscreen_keyforms(&self) -> u32 {
+        self.offscreen_keyforms
+    }
+    pub fn blend_shapes_offscreens(&self) -> u32 {
+        self.blend_shapes_offscreens
     }
 }
 

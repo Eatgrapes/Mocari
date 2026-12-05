@@ -104,6 +104,28 @@ impl Moc3Parts {
         self.parent_part_indices.get(part_index).copied()
     }
 
+    pub(crate) fn hierarchy_order(&self) -> Option<Vec<usize>> {
+        super::parse::hierarchy_order(&self.parent_part_indices)
+    }
+
+    pub(super) fn keyform_weights(
+        &self,
+        part: usize,
+        bindings: &Moc3KeyformBindings,
+        values: &[f32],
+    ) -> Option<Vec<(usize, f32)>> {
+        let count = usize::try_from(*self.keyform_counts.get(part)?).ok()?;
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let begin = usize::try_from(*self.keyform_begin_indices.get(part)?).ok()?;
+        bindings
+            .keyform_slots(*self.keyform_binding_band_indices.get(part)?, count, values)?
+            .into_iter()
+            .map(|slot| Some((begin.checked_add(slot.local_index)?, slot.weight)))
+            .collect()
+    }
+
     pub fn interpolate_opacity(
         &self,
         part_index: usize,

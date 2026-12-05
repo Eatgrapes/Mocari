@@ -18,6 +18,22 @@ mod ids {
 mod core_parameters {
     use mocari::core::{clamp_parameter_value, core_repeat_fold, parameter_dirty};
 
+    #[test]
+    fn parameter_repeat_preserves_endpoints_and_wraps_both_directions() {
+        use mocari::core::repeat_parameter_value;
+        for (value, expected) in [
+            (0.0, 0.0),
+            (360.0, 360.0),
+            (370.0, 10.0),
+            (-10.0, 350.0),
+            (-360.0, 360.0),
+            (720.0, 0.0),
+        ] {
+            assert_eq!(repeat_parameter_value(value, 0.0, 360.0), expected);
+        }
+        assert_eq!(repeat_parameter_value(4.0, 2.0, 2.0), 2.0);
+    }
+
     fn assert_close(actual: f32, expected: f32) {
         assert!(
             (actual - expected).abs() < 0.00001,

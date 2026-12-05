@@ -42,7 +42,9 @@ pub use math::{
     Matrix44, ModelMatrix, Vector2, degrees_to_radian, direction_to_radian, radian_to_degrees,
     radian_to_direction,
 };
-pub use parameters::{clamp_parameter_value, core_repeat_fold, parameter_dirty};
+pub use parameters::{
+    clamp_parameter_value, core_repeat_fold, parameter_dirty, repeat_parameter_value,
+};
 pub use physics::{
     PhysicsInputAccumulator, PhysicsOptions, PhysicsParticle, PhysicsRange, PhysicsRuntime,
     normalize_physics_parameter, parent_gravity_for_physics_output,

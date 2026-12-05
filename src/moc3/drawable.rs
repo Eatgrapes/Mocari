@@ -1,6 +1,13 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::core::draw_order_from_raw;
 
-use super::{Moc3ArtMeshKeyforms, Moc3ArtMeshes};
+use super::{Moc3ArtMeshKeyforms, Moc3ArtMeshes, Moc3BlendMode};
+
+static NEXT_REVISION: AtomicUsize = AtomicUsize::new(1);
+fn next_revision() -> usize {
+    NEXT_REVISION.fetch_add(1, Ordering::Relaxed)
+}
 
 const DRAWABLE_BLEND_ADDITIVE: u8 = 1 << 0;
 const DRAWABLE_BLEND_MULTIPLICATIVE: u8 = 1 << 1;
@@ -30,12 +37,14 @@ impl Moc3DrawableVertex {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 /// A drawable mesh generated from MOC3 art mesh data.
 ///
 /// Renderers draw these meshes with the texture, opacity, blend mode, mask
 /// information, and colors carried by the mesh.
 pub struct Moc3DrawableMesh {
+    vertex_revision: usize,
+    composite_blend_mode: Moc3BlendMode,
     texture_index: i32,
     drawable_flags: u8,
     opacity: f32,
@@ -72,7 +81,34 @@ impl Moc3DrawableBlendMode {
     }
 }
 
+impl PartialEq for Moc3DrawableMesh {
+    fn eq(&self, other: &Self) -> bool {
+        self.texture_index == other.texture_index
+            && self.drawable_flags == other.drawable_flags
+            && self.opacity == other.opacity
+            && self.draw_order == other.draw_order
+            && self.render_order == other.render_order
+            && self.multiply_color == other.multiply_color
+            && self.screen_color == other.screen_color
+            && self.vertices == other.vertices
+            && self.indices == other.indices
+            && self.masks == other.masks
+            && self.composite_blend_mode == other.composite_blend_mode
+    }
+}
+
 impl Moc3DrawableMesh {
+    /// Opaque token for changes to vertex attributes; clones retain it until modified.
+    pub fn vertex_revision(&self) -> usize {
+        self.vertex_revision
+    }
+    pub fn composite_blend_mode(&self) -> Moc3BlendMode {
+        self.composite_blend_mode
+    }
+    pub(crate) fn set_composite_blend_mode(&mut self, mode: Moc3BlendMode) {
+        self.composite_blend_mode = mode;
+    }
+
     /// Creates a drawable mesh from raw parts.
     pub fn from_parts(
         texture_index: i32,
@@ -108,6 +144,15 @@ impl Moc3DrawableMesh {
         masks: Vec<i32>,
     ) -> Self {
         Self {
+            vertex_revision: next_revision(),
+            composite_blend_mode: Moc3BlendMode::from_raw(match Moc3DrawableBlendMode::from_flags(
+                drawable_flags,
+            ) {
+                Moc3DrawableBlendMode::Normal => 0,
+                Moc3DrawableBlendMode::Additive => 1,
+                Moc3DrawableBlendMode::Multiplicative => 2,
+            })
+            .unwrap_or_default(),
             texture_index,
             drawable_flags,
             opacity,
@@ -137,11 +182,17 @@ impl Moc3DrawableMesh {
     }
 
     pub(crate) fn set_multiply_color(&mut self, color: [f32; 3]) {
-        self.multiply_color = color;
+        if self.multiply_color != color {
+            self.vertex_revision = next_revision();
+            self.multiply_color = color;
+        }
     }
 
     pub(crate) fn set_screen_color(&mut self, color: [f32; 3]) {
-        self.screen_color = color;
+        if self.screen_color != color {
+            self.vertex_revision = next_revision();
+            self.screen_color = color;
+        }
     }
 
     /// Returns the raw drawable flags from the model.
@@ -165,7 +216,10 @@ impl Moc3DrawableMesh {
     }
 
     pub(crate) fn set_opacity(&mut self, opacity: f32) {
-        self.opacity = opacity;
+        if self.opacity != opacity {
+            self.vertex_revision = next_revision();
+            self.opacity = opacity;
+        }
     }
 
     /// Returns the raw draw order value.
@@ -192,6 +246,7 @@ impl Moc3DrawableMesh {
     }
 
     pub(crate) fn vertices_mut(&mut self) -> &mut [Moc3DrawableVertex] {
+        self.vertex_revision = next_revision();
         &mut self.vertices
     }
 

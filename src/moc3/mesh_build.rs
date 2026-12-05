@@ -2,7 +2,7 @@ use crate::core::Vector2;
 
 use super::{
     Moc3ArtMeshKeyformInfo, Moc3ArtMeshKeyforms, Moc3ArtMeshes, Moc3Deformers, Moc3DrawableMesh,
-    Moc3DrawableVertex, Moc3Ids, Moc3KeyformBindings, Moc3OffscreenInfo,
+    Moc3DrawableVertex, Moc3Glues, Moc3Ids, Moc3KeyformBindings, Moc3OffscreenInfo,
     blend_shapes::{BlendShapeScratch, EvaluatedBlendShapes, add_weighted_positions},
     build_moc3_drawable_mesh,
     compose::ComposedDeformers,
@@ -13,6 +13,24 @@ use super::{
 pub(crate) struct Moc3MeshUpdateScratch {
     positions: Vec<Vector2>,
     blend_shapes: BlendShapeScratch,
+    parameters: Vec<f32>,
+    part_opacities: Vec<f32>,
+    dependencies: Vec<Vec<usize>>,
+    dirty: Vec<bool>,
+    glue_components: Vec<Vec<usize>>,
+}
+
+impl Moc3MeshUpdateScratch {
+    pub(crate) fn remember_parameters(&mut self, parameters: &[f32], part_opacities: &[f32]) {
+        self.parameters.clear();
+        self.parameters.extend_from_slice(parameters);
+        self.part_opacities.clear();
+        self.part_opacities.extend_from_slice(part_opacities);
+    }
+
+    pub(crate) fn changed_drawables(&self, count: usize) -> Option<&[bool]> {
+        (self.dirty.len() == count).then_some(&self.dirty)
+    }
 }
 
 pub fn build_moc3_drawable_meshes_for_default_pose(
@@ -102,7 +120,7 @@ pub fn build_moc3_drawable_meshes_with_parameters_offscreen_and_part_opacities(
     art_mesh_keyforms: &Moc3ArtMeshKeyforms,
     deformers: &Moc3Deformers,
     bindings: &Moc3KeyformBindings,
-    ids: &Moc3Ids,
+    _ids: &Moc3Ids,
     offscreen: &Moc3OffscreenInfo,
     parameter_values: &[f32],
     drawable_part_opacities: &[f32],
@@ -120,8 +138,10 @@ pub fn build_moc3_drawable_meshes_with_parameters_offscreen_and_part_opacities(
         mesh.set_opacity(mesh.opacity() * part_opacity);
     }
 
-    for drawable_index in offscreen.effect_source_drawable_indices(ids) {
-        meshes.get_mut(drawable_index)?.set_opacity(0.0);
+    for (index, mesh) in meshes.iter_mut().enumerate() {
+        if let Some(mode) = offscreen.drawable_blend_mode(index) {
+            mesh.set_composite_blend_mode(mode);
+        }
     }
 
     Some(meshes)
@@ -135,8 +155,9 @@ pub(crate) fn update_moc3_drawable_meshes_with_parameters_offscreen_and_part_opa
     art_mesh_keyforms: &Moc3ArtMeshKeyforms,
     deformers: &Moc3Deformers,
     bindings: &Moc3KeyformBindings,
-    ids: &Moc3Ids,
+    _ids: &Moc3Ids,
     offscreen: &Moc3OffscreenInfo,
+    glues: &Moc3Glues,
     parameter_values: &[f32],
     drawable_part_opacities: &[f32],
 ) -> Option<()> {
@@ -144,31 +165,70 @@ pub(crate) fn update_moc3_drawable_meshes_with_parameters_offscreen_and_part_opa
         return None;
     }
 
-    let blend_shapes =
-        bindings.evaluate_blend_shapes(parameter_values, &mut scratch.blend_shapes)?;
-    let composed = deformers.compose(bindings, parameter_values, &blend_shapes)?;
-    for (art_mesh_index, mesh) in meshes.iter_mut().enumerate() {
-        update_moc3_drawable_mesh_for_pose(
-            mesh,
-            &mut scratch.positions,
-            art_meshes,
-            art_mesh_keyforms,
-            &composed,
-            &blend_shapes,
-            bindings,
-            parameter_values,
-            art_mesh_index,
-        )?;
+    if scratch.dependencies.len() != meshes.len() {
+        scratch.dependencies.clear();
+        for index in 0..meshes.len() {
+            let mut dependencies = Vec::new();
+            bindings.add_band_parameters(
+                art_meshes.art_mesh_keyform_binding_band_index(index)?,
+                &mut dependencies,
+            );
+            deformers.add_parameter_dependencies(
+                art_meshes.art_mesh_parent_deformer_index(index)?,
+                bindings,
+                &mut dependencies,
+            )?;
+            dependencies.extend(bindings.blend_shape_parameters());
+            dependencies.sort_unstable();
+            dependencies.dedup();
+            scratch.dependencies.push(dependencies);
+        }
+        scratch.glue_components =
+            glues.connect_dependencies(bindings, &mut scratch.dependencies)?;
     }
-
-    for (drawable_index, part_opacity) in drawable_part_opacities.iter().copied().enumerate() {
-        let mesh = meshes.get_mut(drawable_index)?;
-        mesh.set_opacity(mesh.opacity() * part_opacity);
+    scratch.dirty.resize(meshes.len(), true);
+    for (index, dirty) in scratch.dirty.iter_mut().enumerate() {
+        *dirty = scratch.parameters.len() != parameter_values.len()
+            || scratch.part_opacities.get(index) != drawable_part_opacities.get(index)
+            || scratch.dependencies[index].iter().any(|&parameter| {
+                scratch.parameters.get(parameter) != parameter_values.get(parameter)
+            });
     }
-
-    for drawable_index in offscreen.effect_source_drawable_indices(ids) {
-        meshes.get_mut(drawable_index)?.set_opacity(0.0);
+    for component in &scratch.glue_components {
+        if component.iter().any(|&index| scratch.dirty[index]) {
+            for &index in component {
+                scratch.dirty[index] = true;
+            }
+        }
     }
+    if scratch.dirty.iter().any(|&dirty| dirty) {
+        let blend_shapes =
+            bindings.evaluate_blend_shapes(parameter_values, &mut scratch.blend_shapes)?;
+        let composed = deformers.compose(bindings, parameter_values, &blend_shapes)?;
+        for (index, mesh) in meshes.iter_mut().enumerate() {
+            if !scratch.dirty[index] {
+                continue;
+            }
+            update_moc3_drawable_mesh_for_pose(
+                mesh,
+                &mut scratch.positions,
+                art_meshes,
+                art_mesh_keyforms,
+                &composed,
+                &blend_shapes,
+                bindings,
+                parameter_values,
+                index,
+            )?;
+            mesh.set_opacity(
+                mesh.opacity() * drawable_part_opacities.get(index).copied().unwrap_or(1.0),
+            );
+            if let Some(mode) = offscreen.drawable_blend_mode(index) {
+                mesh.set_composite_blend_mode(mode);
+            }
+        }
+    }
+    scratch.remember_parameters(parameter_values, drawable_part_opacities);
 
     Some(())
 }

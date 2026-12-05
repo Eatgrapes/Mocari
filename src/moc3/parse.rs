@@ -2,6 +2,31 @@ use crate::{Error, Result};
 
 use super::{Endianness, Moc3SectionOffsets};
 
+pub(super) fn hierarchy_order(parents: &[i32]) -> Option<Vec<usize>> {
+    let mut state = vec![0u8; parents.len()];
+    let mut order = Vec::with_capacity(parents.len());
+    let mut path = Vec::new();
+    for start in 0..parents.len() {
+        path.clear();
+        let mut current = Some(start);
+        while let Some(index) = current {
+            match *state.get(index)? {
+                2 => break,
+                1 => return None,
+                _ => {}
+            }
+            state[index] = 1;
+            path.push(index);
+            current = usize::try_from(parents[index]).ok();
+        }
+        for &index in path.iter().rev() {
+            state[index] = 2;
+            order.push(index);
+        }
+    }
+    Some(order)
+}
+
 pub(super) fn read_i16(bytes: &[u8], offset: usize, endianness: Endianness) -> i16 {
     let raw = read_array(bytes, offset);
     match endianness {
@@ -258,4 +283,19 @@ pub(super) fn invalid_moc3(message: impl Into<String>) -> Error {
     Error::InvalidMoc3 {
         message: message.into(),
     }
+}
+
+pub(super) fn read_color_channels(
+    bytes: &[u8],
+    offsets: &Moc3SectionOffsets,
+    slots: [usize; 3],
+    count: usize,
+    endianness: super::Endianness,
+    default: f32,
+) -> Result<[Vec<f32>; 3]> {
+    Ok([
+        read_f32_section_or_default(bytes, offsets, slots[0], count, endianness, default)?,
+        read_f32_section_or_default(bytes, offsets, slots[1], count, endianness, default)?,
+        read_f32_section_or_default(bytes, offsets, slots[2], count, endianness, default)?,
+    ])
 }

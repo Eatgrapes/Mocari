@@ -9,8 +9,8 @@ use super::{
     },
     keyform_bindings::{Moc3KeyformBindings, Moc3KeyformSlot},
     parse::{
-        invalid_moc3, read_bool_section, read_f32_section, read_f32_section_or_default,
-        read_i32_section, read_i32_section_or_default, to_usize,
+        invalid_moc3, read_bool_section, read_color_channels, read_f32_section,
+        read_f32_section_or_default, read_i32_section, read_i32_section_or_default, to_usize,
     },
 };
 
@@ -70,6 +70,7 @@ struct InterpolatedRotation {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Moc3Deformers {
     parent_deformer_indices: Vec<i32>,
+    evaluation_order: Vec<usize>,
     deformer_kinds: Vec<Moc3DeformerKind>,
     specific_indices: Vec<i32>,
     warp_keyform_binding_band_indices: Vec<i32>,
@@ -138,14 +139,18 @@ impl Moc3Deformers {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        let parent_deformer_indices = read_i32_section(
+            bytes,
+            &offsets,
+            DEFORMER_PARENT_DEFORMER_INDICES_SLOT,
+            deformer_count,
+            endianness,
+        )?;
+        let evaluation_order = super::parse::hierarchy_order(&parent_deformer_indices)
+            .ok_or_else(|| invalid_moc3("invalid deformer hierarchy"))?;
         Ok(Self {
-            parent_deformer_indices: read_i32_section(
-                bytes,
-                &offsets,
-                DEFORMER_PARENT_DEFORMER_INDICES_SLOT,
-                deformer_count,
-                endianness,
-            )?,
+            parent_deformer_indices,
+            evaluation_order,
             deformer_kinds,
             specific_indices: read_i32_section(
                 bytes,
@@ -326,11 +331,8 @@ impl Moc3Deformers {
         blend_shapes: &EvaluatedBlendShapes<'_>,
     ) -> Option<ComposedDeformers> {
         let count = self.deformer_kinds.len();
-        let mut order: Vec<usize> = (0..count).collect();
-        order.sort_by_key(|&idx| self.deformer_depth(idx));
-
         let mut composed: Vec<Option<ComposedDeformer>> = vec![None; count];
-        for idx in order {
+        for &idx in &self.evaluation_order {
             let parent = *self.parent_deformer_indices.get(idx)?;
             let specific = usize::try_from(*self.specific_indices.get(idx)?).ok()?;
             let parent_inactive = parent >= 0
@@ -412,28 +414,24 @@ impl Moc3Deformers {
         ))
     }
 
-    fn deformer_depth(&self, index: usize) -> usize {
-        let mut depth = 0usize;
-        let mut current = index;
-        loop {
-            let parent = self
-                .parent_deformer_indices
-                .get(current)
-                .copied()
-                .unwrap_or(-1);
-            if parent < 0 {
-                break;
-            }
-            current = match usize::try_from(parent) {
-                Ok(value) => value,
-                Err(_) => break,
+    pub(super) fn add_parameter_dependencies(
+        &self,
+        mut parent: i32,
+        bindings: &Moc3KeyformBindings,
+        parameters: &mut Vec<usize>,
+    ) -> Option<()> {
+        while let Ok(index) = usize::try_from(parent) {
+            let specific = usize::try_from(*self.specific_indices.get(index)?).ok()?;
+            let band = match self.deformer_kinds.get(index)? {
+                Moc3DeformerKind::Warp => *self.warp_keyform_binding_band_indices.get(specific)?,
+                Moc3DeformerKind::Rotation => {
+                    *self.rotation_keyform_binding_band_indices.get(specific)?
+                }
             };
-            depth += 1;
-            if depth > self.parent_deformer_indices.len() {
-                break;
-            }
+            bindings.add_band_parameters(band, parameters);
+            parent = *self.parent_deformer_indices.get(index)?;
         }
-        depth
+        Some(())
     }
 
     fn warp_keyform_slots(
@@ -609,21 +607,6 @@ impl Moc3Deformers {
 
 fn interpolate_bool(value: f32) -> bool {
     (value + 0.001).trunc() != 0.0
-}
-
-fn read_color_channels(
-    bytes: &[u8],
-    offsets: &Moc3SectionOffsets,
-    slots: [usize; 3],
-    count: usize,
-    endianness: super::Endianness,
-    default: f32,
-) -> Result<[Vec<f32>; 3]> {
-    Ok([
-        read_f32_section_or_default(bytes, offsets, slots[0], count, endianness, default)?,
-        read_f32_section_or_default(bytes, offsets, slots[1], count, endianness, default)?,
-        read_f32_section_or_default(bytes, offsets, slots[2], count, endianness, default)?,
-    ])
 }
 
 fn interpolate_colors(

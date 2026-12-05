@@ -10,6 +10,7 @@ const OFFSET_TABLE_END: usize = OFFSET_TABLE_START + OFFSET_COUNT * U32_SIZE;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Moc3SectionOffsets {
     offsets: [u32; OFFSET_COUNT],
+    extended: Option<[u32; 7]>,
 }
 
 impl Moc3SectionOffsets {
@@ -36,7 +37,36 @@ impl Moc3SectionOffsets {
             validate_optional_offset(bytes, offset, index)?;
         }
 
-        Ok(Self { offsets })
+        let mut extended = [0; 7];
+        if header.version() == super::Moc3Version::V5_3_0 {
+            if bytes.len() < OFFSET_TABLE_END + extended.len() * U32_SIZE {
+                return Err(invalid_offsets(
+                    "extended section offset table is incomplete",
+                ));
+            }
+            for (index, offset) in extended.iter_mut().enumerate() {
+                *offset = read_u32(
+                    bytes,
+                    OFFSET_TABLE_END + index * U32_SIZE,
+                    header.endianness(),
+                );
+                validate_optional_offset(bytes, *offset, OFFSET_COUNT + index)?;
+            }
+            let end = OFFSET_TABLE_END + extended.len() * U32_SIZE;
+            if offsets
+                .iter()
+                .chain(&extended)
+                .any(|&offset| offset != 0 && (offset as usize) < end)
+            {
+                return Err(invalid_offsets(
+                    "section points into the extended offset table",
+                ));
+            }
+        }
+        Ok(Self {
+            offsets,
+            extended: (header.version() == super::Moc3Version::V5_3_0).then_some(extended),
+        })
     }
 
     pub fn count_info_offset(&self) -> u32 {
@@ -52,7 +82,11 @@ impl Moc3SectionOffsets {
     }
 
     pub fn section_offset(&self, index: usize) -> Option<u32> {
-        self.offsets.get(index).copied()
+        if index < OFFSET_COUNT {
+            self.offsets.get(index).copied()
+        } else {
+            self.extended.as_ref()?.get(index - OFFSET_COUNT).copied()
+        }
     }
 }
 

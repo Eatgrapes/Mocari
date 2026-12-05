@@ -6,12 +6,15 @@ use crate::{
 use super::{
     Moc3CountInfo, Moc3Header, Moc3SectionOffsets,
     blend_shapes::{BlendShapeScratch, EvaluatedBlendShapes, Moc3BlendShapes},
-    parse::{invalid_moc3, read_f32_section, read_i32_section, to_usize},
+    parse::{
+        invalid_moc3, read_f32_section, read_i32_section, read_i32_section_or_default, to_usize,
+    },
 };
 
 const PARAMETER_MAX_VALUES_SLOT: usize = 51;
 const PARAMETER_MIN_VALUES_SLOT: usize = 52;
 const PARAMETER_DEFAULT_VALUES_SLOT: usize = 53;
+const PARAMETER_REPEATS_SLOT: usize = 54;
 const PARAMETER_BINDING_BEGIN_INDICES_SLOT: usize = 56;
 const KEYFORM_BINDING_INDICES_SLOT: usize = 72;
 const KEYFORM_BINDING_BAND_BEGIN_INDICES_SLOT: usize = 73;
@@ -25,6 +28,7 @@ pub struct Moc3KeyformBindings {
     parameter_min_values: Vec<f32>,
     parameter_max_values: Vec<f32>,
     parameter_default_values: Vec<f32>,
+    parameter_repeats: Vec<i32>,
     binding_parameter_indices: Vec<usize>,
     keyform_binding_indices: Vec<i32>,
     band_begin_indices: Vec<i32>,
@@ -75,6 +79,14 @@ impl Moc3KeyformBindings {
 
         Ok(Self {
             binding_parameter_indices,
+            parameter_repeats: read_i32_section_or_default(
+                bytes,
+                &offsets,
+                PARAMETER_REPEATS_SLOT,
+                parameter_count,
+                endianness,
+                0,
+            )?,
             parameter_min_values: read_f32_section(
                 bytes,
                 &offsets,
@@ -151,6 +163,11 @@ impl Moc3KeyformBindings {
         &self.parameter_max_values
     }
 
+    /// Returns the repeat flags authored in the model, in parameter order.
+    pub fn parameter_repeats(&self) -> &[i32] {
+        &self.parameter_repeats
+    }
+
     pub(super) fn evaluate_blend_shapes<'a>(
         &'a self,
         parameter_values: &[f32],
@@ -158,6 +175,20 @@ impl Moc3KeyformBindings {
     ) -> Option<EvaluatedBlendShapes<'a>> {
         self.blend_shapes
             .evaluate(&self.key_values, parameter_values, scratch)
+    }
+
+    pub(super) fn add_band_parameters(&self, band: i32, parameters: &mut Vec<usize>) {
+        if let Some(bindings) = self.band_keyform_bindings(band) {
+            parameters.extend(bindings.iter().filter_map(|&binding| {
+                usize::try_from(binding)
+                    .ok()
+                    .and_then(|index| self.binding_parameter_indices.get(index).copied())
+            }));
+        }
+    }
+
+    pub(super) fn blend_shape_parameters(&self) -> impl Iterator<Item = usize> + '_ {
+        self.blend_shapes.parameter_indices()
     }
 
     pub fn default_keyform_index(&self, band_index: i32, keyform_count: usize) -> Option<usize> {

@@ -193,6 +193,16 @@ impl Moc3Glues {
         bindings: &Moc3KeyformBindings,
         parameter_values: &[f32],
     ) -> Option<()> {
+        self.apply_changed(meshes, bindings, parameter_values, None)
+    }
+
+    pub(crate) fn apply_changed(
+        &self,
+        meshes: &mut [Moc3DrawableMesh],
+        bindings: &Moc3KeyformBindings,
+        parameter_values: &[f32],
+        changed: Option<&[bool]>,
+    ) -> Option<()> {
         for index in 0..self.len() {
             let info_count = usize::try_from(*self.info_counts.get(index)?).ok()?;
             if info_count == 0 {
@@ -204,6 +214,12 @@ impl Moc3Glues {
 
             let mesh_a = usize::try_from(*self.art_mesh_indices_a.get(index)?).ok()?;
             let mesh_b = usize::try_from(*self.art_mesh_indices_b.get(index)?).ok()?;
+            if let Some(changed) = changed
+                && !*changed.get(mesh_a)?
+                && !*changed.get(mesh_b)?
+            {
+                continue;
+            }
             let intensity = self.interpolate_intensity(index, bindings, parameter_values)?;
             let info_begin = usize::try_from(*self.info_begin_indices.get(index)?).ok()?;
             let info_end = info_begin.checked_add(info_count)?;
@@ -214,6 +230,53 @@ impl Moc3Glues {
         }
 
         Some(())
+    }
+
+    pub(super) fn connect_dependencies(
+        &self,
+        bindings: &Moc3KeyformBindings,
+        dependencies: &mut [Vec<usize>],
+    ) -> Option<Vec<Vec<usize>>> {
+        let mut neighbors = vec![Vec::new(); dependencies.len()];
+        for index in 0..self.len() {
+            if self.info_counts[index] == 0 {
+                continue;
+            }
+            let a = usize::try_from(self.art_mesh_indices_a[index]).ok()?;
+            let b = usize::try_from(self.art_mesh_indices_b[index]).ok()?;
+            neighbors.get_mut(a)?.push(b);
+            neighbors.get_mut(b)?.push(a);
+            bindings.add_band_parameters(self.binding_indices[index], dependencies.get_mut(a)?);
+        }
+        let mut visited = vec![false; dependencies.len()];
+        let mut components = Vec::new();
+        let mut pending = Vec::new();
+        for start in 0..neighbors.len() {
+            if visited[start] || neighbors[start].is_empty() {
+                continue;
+            }
+            let mut members = Vec::new();
+            pending.push(start);
+            while let Some(index) = pending.pop() {
+                if visited[index] {
+                    continue;
+                }
+                visited[index] = true;
+                members.push(index);
+                pending.extend_from_slice(&neighbors[index]);
+            }
+            let mut parameters = members
+                .iter()
+                .flat_map(|&index| dependencies[index].iter().copied())
+                .collect::<Vec<_>>();
+            parameters.sort_unstable();
+            parameters.dedup();
+            for &index in &members {
+                dependencies[index].clone_from(&parameters);
+            }
+            components.push(members);
+        }
+        Some(components)
     }
 
     fn interpolate_intensity(
@@ -275,6 +338,9 @@ fn apply_glue_to_mesh_pair(
 }
 
 fn mutable_pair<T>(slice: &mut [T], a: usize, b: usize) -> Option<(&mut T, &mut T)> {
+    if a >= slice.len() || b >= slice.len() {
+        return None;
+    }
     if a < b {
         let (left, right) = slice.split_at_mut(b);
         Some((left.get_mut(a)?, right.get_mut(0)?))
