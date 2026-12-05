@@ -36,6 +36,7 @@
 //! # }
 //! ```
 
+pub mod animation;
 /// Filesystem helpers for loading model assets and decoded textures.
 pub mod assets;
 /// Math, interpolation, parameter, and physics primitives used by the runtime.
@@ -55,8 +56,9 @@ pub mod render;
 /// Mutable model state used for parameter edits, pose updates, and mesh output.
 pub mod runtime;
 
+pub use crate::animation::{Breath, BreathParameter, EyeBlink, LipSync, LookAt, ModelAnimator};
 pub use crate::core::{DrawableId, Id, ParameterId, PartId};
 pub use crate::error::{Error, Result};
 pub use crate::expression::{ExpressionManager, ExpressionPlayer};
-pub use crate::motion::MotionPlayer;
+pub use crate::motion::{MotionEvent, MotionHandle, MotionManager, MotionPlayer, MotionPriority};
 pub use crate::runtime::{HitAreaInfo, ModelRuntime, ParameterInfo};

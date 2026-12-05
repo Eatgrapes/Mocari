@@ -129,12 +129,36 @@ struct FileReferences {
 pub struct MotionReference {
     #[serde(rename = "File")]
     file: String,
+    #[serde(rename = "Sound", default)]
+    sound: Option<String>,
+    #[serde(rename = "FadeInTime", default)]
+    fade_in_time: Option<serde_json::Number>,
+    #[serde(rename = "FadeOutTime", default)]
+    fade_out_time: Option<serde_json::Number>,
 }
 
 impl MotionReference {
     /// Returns the motion file path relative to the model file.
     pub fn file(&self) -> &str {
         &self.file
+    }
+
+    pub fn sound(&self) -> Option<&str> {
+        self.sound.as_deref()
+    }
+    pub fn fade_in_time(&self) -> Option<f32> {
+        self.fade_in_time
+            .as_ref()
+            .and_then(serde_json::Number::as_f64)
+            .map(|value| value as f32)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+    }
+    pub fn fade_out_time(&self) -> Option<f32> {
+        self.fade_out_time
+            .as_ref()
+            .and_then(serde_json::Number::as_f64)
+            .map(|value| value as f32)
+            .filter(|value| value.is_finite() && *value >= 0.0)
     }
 }
 

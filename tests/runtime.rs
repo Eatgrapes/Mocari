@@ -6,6 +6,140 @@ use mocari::{
 };
 
 #[test]
+fn motion_events_cross_loops_once_and_priorities_control_interruptions() {
+    use mocari::{MotionEvent, MotionManager, MotionPriority};
+    let motion=Motion3::from_json_str(r#"{"Version":3,"FadeInTime":0.0,"FadeOutTime":0.25,"Meta":{"Duration":1.0,"Fps":30.0,"Loop":true},"UserData":[{"Time":0.0,"Value":"start"},{"Time":0.5,"Value":"middle"}],"Curves":[]}"#).unwrap();
+    let mut player = MotionPlayer::new(motion.clone());
+    player.tick(2.1);
+    assert_eq!(
+        player
+            .drain_events()
+            .map(|e| e.value().to_owned())
+            .collect::<Vec<_>>(),
+        ["start", "middle", "start", "middle", "start"]
+    );
+    player.tick(0.0);
+    assert_eq!(player.drain_events().count(), 0);
+    let mut manager = MotionManager::new();
+    let first = manager
+        .play(MotionPlayer::new(motion.clone()), MotionPriority::Force)
+        .unwrap();
+    assert!(
+        manager
+            .play(MotionPlayer::new(motion.clone()), MotionPriority::Normal)
+            .is_none()
+    );
+    let second = manager
+        .play(MotionPlayer::new(motion), MotionPriority::Force)
+        .unwrap();
+    assert_ne!(first, second);
+    manager.tick(0.25);
+    assert!(manager.drain_events().any(
+        |event| matches!(event,MotionEvent::Finished {handle,interrupted:true} if handle==first)
+    ));
+    manager.tick(0.25);
+    assert!(
+        !manager
+            .drain_events()
+            .any(|event| matches!(event,MotionEvent::Finished {handle,..} if handle==first))
+    );
+}
+
+#[test]
+fn memory_assets_and_global_motion_fades_drive_independent_instances() {
+    use std::path::Path;
+    let source = |path: &Path| -> std::io::Result<Vec<u8>> {
+        match path.to_str().unwrap() {
+            "model.json" => Ok(
+                br#"{"Version":3,"FileReferences":{"Moc":"model.moc3","Textures":[]}}"#.to_vec(),
+            ),
+            "model.moc3" => Ok(include_bytes!("../assets/models/Hiyori/Hiyori.moc3").to_vec()),
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    };
+    let mut model = mocari::assets::load_model_runtime_from_source("model.json", &source).unwrap();
+    let original = model.clone();
+    let motion=Motion3::from_json_str(r#"{"Version":3,"FadeInTime":1.0,"FadeOutTime":0.0,"Meta":{"Duration":2.0,"Fps":30.0,"Loop":false},"Curves":[{"Target":"Parameter","Id":"ParamAngleX","Segments":[0.0,20.0,0,2.0,20.0]}]}"#).unwrap();
+    let mut player = MotionPlayer::new(motion);
+    player.tick(0.5);
+    player.apply(model.runtime_mut());
+    assert!((model.runtime().parameter_value("ParamAngleX").unwrap() - 10.0).abs() < 0.0001);
+    assert_eq!(original.runtime().parameter_value("ParamAngleX"), Some(0.0));
+    model
+        .runtime_mut()
+        .set_parameter_repeat("ParamAngleX", Some(true));
+    model.runtime_mut().set_parameter("ParamAngleX", 40.0);
+    assert_eq!(model.runtime().parameter_value("ParamAngleX"), Some(-20.0));
+}
+
+#[test]
+fn ren_offscreen_opacities_match_core_6_0_1() {
+    let model = load_model_runtime("assets/models/Ren/Ren.model3.json").unwrap();
+    let nodes = model.runtime().offscreens();
+    assert_eq!(nodes.len(), 24);
+    for (index, expected) in [
+        (4, 0.6),
+        (5, 0.3),
+        (9, 0.5),
+        (10, 0.5),
+        (17, 0.0),
+        (18, 0.0),
+    ] {
+        assert!((nodes[index].opacity() - expected).abs() < 0.00001);
+    }
+    assert!(nodes.iter().any(|node| node.parent().is_some()));
+}
+
+#[test]
+fn incremental_glue_updates_match_fresh_instances_without_refreshing_every_mesh() {
+    let original = load_model_runtime("assets/models/Hiyori/Hiyori.model3.json").unwrap();
+    let mut incremental = original.runtime().clone();
+    let revisions = incremental
+        .meshes()
+        .iter()
+        .map(|mesh| mesh.vertex_revision())
+        .collect::<Vec<_>>();
+    incremental.update_meshes().unwrap();
+    assert!(
+        incremental
+            .meshes()
+            .iter()
+            .zip(&revisions)
+            .all(|(mesh, &revision)| mesh.vertex_revision() == revision)
+    );
+    for (id, value) in [
+        ("ParamEyeLOpen", 0.0),
+        ("ParamAngleX", 30.0),
+        ("ParamEyeLOpen", 1.0),
+        ("ParamMouthOpenY", 1.0),
+        ("ParamAngleX", -30.0),
+    ] {
+        incremental.set_parameter(id, value);
+        incremental.update_meshes().unwrap();
+        if id == "ParamEyeLOpen" && value == 0.0 {
+            let changed = incremental
+                .meshes()
+                .iter()
+                .zip(&revisions)
+                .filter(|(mesh, revision)| mesh.vertex_revision() != **revision)
+                .count();
+            assert!(changed > 0 && changed < revisions.len());
+        }
+        let mut fresh = original.runtime().clone();
+        for (index, &parameter) in incremental.parameter_values().iter().enumerate() {
+            fresh.set_parameter_by_index(index, parameter);
+        }
+        fresh.update_meshes().unwrap();
+        for (actual, expected) in incremental.meshes().iter().zip(fresh.meshes()) {
+            assert_eq!(actual.opacity(), expected.opacity());
+            if actual.opacity() > 0.0 {
+                assert_eq!(actual.vertices(), expected.vertices());
+            }
+        }
+    }
+}
+
+#[test]
 fn runtime_default_pose_matches_default_model() {
     let runtime = load_model_runtime("assets/models/Haru/Haru.model3.json").unwrap();
     let default = load_model("assets/models/Haru/Haru.model3.json").unwrap();
@@ -317,6 +451,9 @@ fn looping_motion_wraps_time() {
     player.tick(1.5);
     assert!(!player.is_finished());
     assert!((player.time() - 0.5).abs() < 0.0001);
+    assert!((player.fade_weight() - 0.5).abs() < 0.0001);
+    player.set_loop_fade_in(false);
+    assert_eq!(player.fade_weight(), 1.0);
 }
 
 #[test]

@@ -11,6 +11,9 @@ pub struct Motion3 {
     version: u32,
     meta: MotionMeta,
     curves: Vec<MotionCurve>,
+    fade_in_time: f32,
+    fade_out_time: f32,
+    events: Vec<MotionUserData>,
 }
 
 impl Motion3 {
@@ -29,6 +32,18 @@ impl Motion3 {
         }
 
         let are_beziers_restricted = raw.meta.are_beziers_restricted;
+        if !raw.meta.duration.is_finite() || raw.meta.duration < 0.0 || !raw.meta.fps.is_finite() {
+            return Err(invalid_segments("motion duration and FPS must be valid"));
+        }
+        let mut events = raw.user_data;
+        if events.iter().any(|event| {
+            !event.time.is_finite() || event.time < 0.0 || event.time > raw.meta.duration
+        }) {
+            return Err(invalid_segments(
+                "motion event time is outside its duration",
+            ));
+        }
+        events.sort_by(|a, b| a.time.total_cmp(&b.time));
         let curves = raw
             .curves
             .into_iter()
@@ -39,6 +54,15 @@ impl Motion3 {
             version: raw.version,
             meta: raw.meta,
             curves,
+            fade_in_time: raw
+                .fade_in_time
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(1.0),
+            fade_out_time: raw
+                .fade_out_time
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(1.0),
+            events,
         })
     }
 
@@ -55,6 +79,35 @@ impl Motion3 {
     /// Returns all animation curves in this motion.
     pub fn curves(&self) -> &[MotionCurve] {
         &self.curves
+    }
+
+    pub fn fade_in_time(&self) -> f32 {
+        self.fade_in_time
+    }
+
+    pub fn fade_out_time(&self) -> f32 {
+        self.fade_out_time
+    }
+
+    pub fn events(&self) -> &[MotionUserData] {
+        &self.events
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct MotionUserData {
+    #[serde(rename = "Time")]
+    time: f32,
+    #[serde(rename = "Value")]
+    value: String,
+}
+
+impl MotionUserData {
+    pub fn time(&self) -> f32 {
+        self.time
+    }
+    pub fn value(&self) -> &str {
+        &self.value
     }
 }
 
@@ -177,10 +230,11 @@ impl MotionCurve {
             return Some(self.first_point.value);
         }
 
-        for segment in &self.segments {
-            if time < segment.end().time {
-                return segment.sample(time, self.are_beziers_restricted);
-            }
+        let index = self
+            .segments
+            .partition_point(|segment| segment.end().time <= time);
+        if let Some(segment) = self.segments.get(index) {
+            return segment.sample(time, self.are_beziers_restricted);
         }
 
         self.segments
@@ -193,6 +247,15 @@ impl MotionCurve {
 impl MotionCurve {
     fn from_raw(raw: RawMotionCurve, are_beziers_restricted: bool) -> Result<Self> {
         let (first_point, segments) = parse_segments(&raw.segments)?;
+        let mut previous_time = first_point.time;
+        for segment in &segments {
+            if segment.end().time < previous_time {
+                return Err(invalid_segments(
+                    "motion segment times must be nondecreasing",
+                ));
+            }
+            previous_time = segment.end().time;
+        }
 
         Ok(Self {
             target: raw.target,
@@ -374,6 +437,12 @@ struct RawMotion3 {
     meta: MotionMeta,
     #[serde(rename = "Curves", default)]
     curves: Vec<RawMotionCurve>,
+    #[serde(rename = "FadeInTime", default)]
+    fade_in_time: Option<f32>,
+    #[serde(rename = "FadeOutTime", default)]
+    fade_out_time: Option<f32>,
+    #[serde(rename = "UserData", default)]
+    user_data: Vec<MotionUserData>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -391,6 +460,9 @@ struct RawMotionCurve {
 }
 
 fn parse_segments(values: &[f32]) -> Result<(MotionPoint, Vec<MotionSegment>)> {
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(invalid_segments("motion points must be finite"));
+    }
     if values.len() < 2 {
         return Err(invalid_segments(
             "segments must start with a time/value point",
