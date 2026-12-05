@@ -8,18 +8,57 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    thread,
+    sync::Arc,
 };
 
 use crate::{
     json::{Model3, Physics3, Pose3},
     moc3::{
         Moc3ArtMeshKeyforms, Moc3ArtMeshes, Moc3CanvasInfo, Moc3Deformers, Moc3DrawOrderGroups,
-        Moc3DrawableMesh, Moc3Glues, Moc3Ids, Moc3KeyformBindings, Moc3OffscreenInfo, Moc3Parts,
-        build_moc3_drawable_meshes_for_default_pose_with_offscreen_state,
+        Moc3DrawableMesh, Moc3Glues, Moc3Ids, Moc3KeyformBindings, Moc3Offscreen,
+        Moc3OffscreenInfo, Moc3Parts,
     },
     runtime::ModelRuntime,
 };
+
+/// Supplies model-relative assets from a filesystem, resource pack, or memory.
+pub trait AssetSource: Sync {
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>>;
+}
+
+impl<F> AssetSource for F
+where
+    F: Fn(&Path) -> std::io::Result<Vec<u8>> + Sync,
+{
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        self(path)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FileSystemAssets;
+
+impl AssetSource for FileSystemAssets {
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        fs::read(path)
+    }
+}
+
+pub fn load_model_from_source(
+    path: impl AsRef<Path>,
+    source: &(impl AssetSource + ?Sized),
+) -> Result<DefaultModel, AssetLoadError> {
+    parse_model(path, source)?.into_default_model()
+}
+
+/// Loads a runtime using caller-provided bytes, resolving references relative to `path`.
+pub fn load_model_runtime_from_source(
+    path: impl AsRef<Path>,
+    source: &(impl AssetSource + ?Sized),
+) -> Result<RuntimeModel, AssetLoadError> {
+    let path = path.as_ref();
+    parse_model(path, source)?.into_runtime_model(path.parent().map(Path::to_path_buf))
+}
 
 #[derive(Debug, Clone)]
 /// A model loaded in its default pose.
@@ -31,10 +70,19 @@ pub struct DefaultModel {
     model: Model3,
     canvas: Moc3CanvasInfo,
     meshes: Vec<Moc3DrawableMesh>,
-    textures: Vec<DecodedTexture>,
+    offscreens: Vec<Moc3Offscreen>,
+    drawable_parents: Vec<Option<usize>>,
+    textures: Arc<[DecodedTexture]>,
 }
 
 impl DefaultModel {
+    pub fn offscreens(&self) -> &[Moc3Offscreen] {
+        &self.offscreens
+    }
+    pub fn drawable_offscreen_parent(&self, index: usize) -> Option<usize> {
+        self.drawable_parents.get(index).copied().flatten()
+    }
+
     /// Returns the parsed `.model3.json` data.
     pub fn model(&self) -> &Model3 {
         &self.model
@@ -64,7 +112,7 @@ impl DefaultModel {
 pub struct DecodedTexture {
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    rgba: Arc<[u8]>,
 }
 
 impl DecodedTexture {
@@ -76,7 +124,7 @@ impl DecodedTexture {
         Self {
             width,
             height,
-            rgba,
+            rgba: rgba.into(),
         }
     }
 
@@ -140,7 +188,7 @@ pub enum AssetLoadError {
 /// `.moc3` file and textures from the same model directory, then builds drawable
 /// meshes using the model's default parameter values.
 pub fn load_model(path: impl AsRef<Path>) -> Result<DefaultModel, AssetLoadError> {
-    parse_model(path)?.into_default_model()
+    load_model_from_source(path, &FileSystemAssets)
 }
 
 /// Loads a model into a mutable runtime.
@@ -152,14 +200,14 @@ pub fn load_model(path: impl AsRef<Path>) -> Result<DefaultModel, AssetLoadError
 pub fn load_model_runtime(path: impl AsRef<Path>) -> Result<RuntimeModel, AssetLoadError> {
     let path = path.as_ref();
     let model_dir = path.parent().map(Path::to_path_buf);
-    parse_model(path)?.into_runtime_model(model_dir)
+    parse_model(path, &FileSystemAssets)?.into_runtime_model(model_dir)
 }
 
 #[derive(Debug, Clone)]
 /// A loaded model with mutable runtime state and decoded textures.
 pub struct RuntimeModel {
     runtime: ModelRuntime,
-    textures: Vec<DecodedTexture>,
+    textures: Arc<[DecodedTexture]>,
     model_dir: Option<PathBuf>,
 }
 
@@ -202,33 +250,24 @@ struct ParsedModel {
     draw_order_groups: Option<Moc3DrawOrderGroups>,
     physics: Option<Physics3>,
     pose: Option<Pose3>,
-    textures: Vec<DecodedTexture>,
+    textures: Arc<[DecodedTexture]>,
 }
 
 impl ParsedModel {
-    fn into_default_model(self) -> Result<DefaultModel, AssetLoadError> {
-        let mut meshes = build_moc3_drawable_meshes_for_default_pose_with_offscreen_state(
-            &self.art_meshes,
-            &self.art_mesh_keyforms,
-            &self.deformers,
-            &self.bindings,
-            &self.ids,
-            &self.offscreen,
-        )
-        .ok_or(AssetLoadError::DrawableMeshes)?;
-        self.glues
-            .apply(
-                &mut meshes,
-                &self.bindings,
-                self.bindings.parameter_default_values(),
-            )
-            .ok_or(AssetLoadError::DrawableMeshes)?;
-
+    fn into_default_model(mut self) -> Result<DefaultModel, AssetLoadError> {
+        self.pose = None;
+        self.physics = None;
+        let loaded = self.into_runtime_model(None)?;
+        let runtime = loaded.runtime;
         Ok(DefaultModel {
-            model: self.model,
-            canvas: self.canvas,
-            meshes,
-            textures: self.textures,
+            model: runtime.model().clone(),
+            canvas: runtime.canvas(),
+            drawable_parents: (0..runtime.meshes().len())
+                .map(|index| runtime.drawable_offscreen_parent(index))
+                .collect(),
+            meshes: runtime.meshes().to_vec(),
+            offscreens: runtime.offscreens().to_vec(),
+            textures: loaded.textures,
         })
     }
 
@@ -263,15 +302,18 @@ impl ParsedModel {
     }
 }
 
-fn parse_model(path: impl AsRef<Path>) -> Result<ParsedModel, AssetLoadError> {
+fn parse_model(
+    path: impl AsRef<Path>,
+    source: &(impl AssetSource + ?Sized),
+) -> Result<ParsedModel, AssetLoadError> {
     let path = path.as_ref();
-    let model_source = read_text(path)?;
+    let model_source = read_text(source, path)?;
     let model = Model3::from_json_str(&model_source).map_err(AssetLoadError::Json)?;
     let model_dir = path.parent().ok_or_else(|| AssetLoadError::MissingParent {
         path: path.display().to_string(),
     })?;
     let moc_path = model_dir.join(model.moc());
-    let moc = read_bytes(&moc_path)?;
+    let moc = read_bytes(source, &moc_path)?;
 
     let art_meshes = Moc3ArtMeshes::parse(&moc).map_err(AssetLoadError::Moc3)?;
     let art_mesh_keyforms = Moc3ArtMeshKeyforms::parse(&moc).map_err(AssetLoadError::Moc3)?;
@@ -285,19 +327,19 @@ fn parse_model(path: impl AsRef<Path>) -> Result<ParsedModel, AssetLoadError> {
     let draw_order_groups = Moc3DrawOrderGroups::parse(&moc).map_err(AssetLoadError::Moc3)?;
     let physics = match model.physics() {
         Some(physics_file) => {
-            let physics_source = read_text(&model_dir.join(physics_file))?;
+            let physics_source = read_text(source, &model_dir.join(physics_file))?;
             Some(Physics3::from_json_str(&physics_source).map_err(AssetLoadError::Json)?)
         }
         None => None,
     };
     let pose = match model.pose() {
         Some(pose_file) => {
-            let pose_source = read_text(&model_dir.join(pose_file))?;
+            let pose_source = read_text(source, &model_dir.join(pose_file))?;
             Some(Pose3::from_json_str(&pose_source).map_err(AssetLoadError::Json)?)
         }
         None => None,
     };
-    let textures = decode_textures(model_dir, model.textures())?;
+    let textures = decode_textures(source, model_dir, model.textures())?.into();
 
     Ok(ParsedModel {
         model,
@@ -317,55 +359,67 @@ fn parse_model(path: impl AsRef<Path>) -> Result<ParsedModel, AssetLoadError> {
     })
 }
 
-fn read_text(path: &Path) -> Result<String, AssetLoadError> {
-    fs::read_to_string(path).map_err(|source| AssetLoadError::Io {
+fn read_bytes(
+    source: &(impl AssetSource + ?Sized),
+    path: &Path,
+) -> Result<Vec<u8>, AssetLoadError> {
+    source.read(path).map_err(|source| AssetLoadError::Io {
         path: path.display().to_string(),
         source,
     })
 }
 
-fn read_bytes(path: &Path) -> Result<Vec<u8>, AssetLoadError> {
-    fs::read(path).map_err(|source| AssetLoadError::Io {
+fn read_text(source: &(impl AssetSource + ?Sized), path: &Path) -> Result<String, AssetLoadError> {
+    String::from_utf8(read_bytes(source, path)?).map_err(|error| AssetLoadError::Io {
         path: path.display().to_string(),
-        source,
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, error),
     })
 }
 
 fn decode_textures(
+    source: &(impl AssetSource + ?Sized),
     model_dir: &Path,
     textures: &[String],
 ) -> Result<Vec<DecodedTexture>, AssetLoadError> {
-    let paths = textures
-        .iter()
-        .map(|texture| model_dir.join(texture))
-        .collect::<Vec<_>>();
-    if paths.len() <= 1 {
-        return paths.into_iter().map(decode_texture).collect();
+    let decode = |texture: &String| {
+        let path = model_dir.join(texture);
+        let bytes = read_bytes(source, &path)?;
+        let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).map_err(
+            |source| AssetLoadError::Image {
+                path: path.display().to_string(),
+                source,
+            },
+        )?;
+        let rgba = image.to_rgba8();
+        Ok(DecodedTexture::new(
+            rgba.width(),
+            rgba.height(),
+            rgba.into_raw(),
+        ))
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(textures.len());
+        if workers > 1 {
+            return std::thread::scope(|scope| {
+                let handles: Vec<_> = textures
+                    .chunks(textures.len().div_ceil(workers))
+                    .map(|chunk| {
+                        scope.spawn(|| chunk.iter().map(&decode).collect::<Result<Vec<_>, _>>())
+                    })
+                    .collect();
+                let mut decoded = Vec::with_capacity(textures.len());
+                for handle in handles {
+                    decoded.extend(handle.join().map_err(|_| AssetLoadError::Io {
+                        path: model_dir.display().to_string(),
+                        source: std::io::Error::other("texture decode worker panicked"),
+                    })??);
+                }
+                Ok(decoded)
+            });
+        }
     }
-
-    thread::scope(|scope| {
-        let handles = paths
-            .iter()
-            .map(|path| scope.spawn(move || decode_texture(path)))
-            .collect::<Vec<_>>();
-
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("texture decode thread panicked"))
-            .collect()
-    })
-}
-
-fn decode_texture(path: impl AsRef<Path>) -> Result<DecodedTexture, AssetLoadError> {
-    let path = path.as_ref();
-    let image = image::open(path).map_err(|source| AssetLoadError::Image {
-        path: path.display().to_string(),
-        source,
-    })?;
-    let rgba = image.to_rgba8();
-    Ok(DecodedTexture::new(
-        rgba.width(),
-        rgba.height(),
-        rgba.into_raw(),
-    ))
+    textures.iter().map(decode).collect()
 }
