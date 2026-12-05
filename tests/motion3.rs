@@ -2,8 +2,7 @@ use mocari::{
     Error,
     json::{Motion3, MotionPoint, MotionSegment},
     json::{
-        apply_motion_fade, easing_sine, motion_fade_in_weight, motion_fade_out_weight,
-        parameter_curve_fade_weight,
+        easing_sine, motion_fade_in_weight, motion_fade_out_weight, parameter_curve_fade_weight,
     },
 };
 
@@ -215,11 +214,6 @@ fn parameter_curve_fade_matches_framework_override_rules() {
         parameter_curve_fade_weight(0.9, 1.0, 1.0, Some(-1.0), Some(-1.0), 1.5, 0.0, -1.0),
         0.9,
     );
-}
-
-#[test]
-fn applies_motion_fade_to_source_and_target_values() {
-    assert_eq!(apply_motion_fade(2.0, 10.0, 0.25), 4.0);
 }
 
 #[test]

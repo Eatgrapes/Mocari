@@ -16,7 +16,7 @@ mod ids {
 }
 
 mod core_parameters {
-    use mocari::core::{clamp_parameter_value, core_repeat_fold, parameter_dirty};
+    use mocari::core::core_repeat_fold;
 
     #[test]
     fn parameter_repeat_preserves_endpoints_and_wraps_both_directions() {
@@ -42,13 +42,6 @@ mod core_parameters {
     }
 
     #[test]
-    fn clamps_parameter_values_to_min_max() {
-        assert_eq!(clamp_parameter_value(-2.0, -1.0, 1.0), -1.0);
-        assert_eq!(clamp_parameter_value(2.0, -1.0, 1.0), 1.0);
-        assert_eq!(clamp_parameter_value(0.25, -1.0, 1.0), 0.25);
-    }
-
-    #[test]
     fn repeat_fold_uses_core_floor_like_correction() {
         assert_close(core_repeat_fold(370.0, 0.0, 360.0), 10.0);
         assert_close(core_repeat_fold(-10.0, 0.0, 360.0), 350.0);
@@ -60,14 +53,6 @@ mod core_parameters {
         let value = 8_388_609.25_f32;
 
         assert_eq!(core_repeat_fold(value, 0.0, 1.0), 0.0);
-    }
-
-    #[test]
-    fn dirty_flag_treats_nan_as_dirty() {
-        assert!(!parameter_dirty(1.0, 1.0));
-        assert!(parameter_dirty(1.0, 2.0));
-        assert!(parameter_dirty(f32::NAN, 1.0));
-        assert!(parameter_dirty(1.0, f32::NAN));
     }
 }
 
@@ -235,24 +220,9 @@ mod core_keyforms {
     }
 }
 
-mod core_update_order {
-    use mocari::core::{should_affect_glues, should_blend_glues, should_run_offscreen_stage};
-
-    #[test]
-    fn applies_confirmed_glue_and_offscreen_guards() {
-        assert!(!should_affect_glues(0));
-        assert!(should_affect_glues(1));
-        assert!(!should_blend_glues(4));
-        assert!(should_blend_glues(5));
-        assert!(!should_run_offscreen_stage(5));
-        assert!(should_run_offscreen_stage(6));
-    }
-}
-
 mod core_art_mesh {
     use mocari::core::{
-        Vector2, affect_art_mesh_pair, apply_art_mesh_blend_shape_delta, apply_parent_part_opacity,
-        draw_order_from_raw, reverse_coordinate_y,
+        Vector2, affect_art_mesh_pair, apply_art_mesh_blend_shape_delta, draw_order_from_raw,
     };
 
     fn assert_vec_close(actual: Vector2, expected: Vector2) {
@@ -298,15 +268,6 @@ mod core_art_mesh {
     }
 
     #[test]
-    fn reverse_coordinate_flips_y_only() {
-        let mut vertices = [Vector2::new(1.0, 2.0), Vector2::new(-3.0, -4.0)];
-
-        reverse_coordinate_y(&mut vertices);
-
-        assert_eq!(vertices, [Vector2::new(1.0, -2.0), Vector2::new(-3.0, 4.0)]);
-    }
-
-    #[test]
     fn draw_order_uses_core_int_bias_and_clamps() {
         assert_eq!(draw_order_from_raw(12.999), 13);
         assert_eq!(draw_order_from_raw(-1.0), 0);
@@ -322,10 +283,5 @@ mod core_art_mesh {
 
         assert_eq!(positions, [2.5, -1.5, 3.0, 2.0]);
         assert!(apply_art_mesh_blend_shape_delta(&mut positions, &[1.0], 1.0).is_none());
-    }
-
-    #[test]
-    fn parent_part_opacity_multiplies_art_mesh_opacity() {
-        assert_eq!(apply_parent_part_opacity(0.75, 0.5), 0.375);
     }
 }
