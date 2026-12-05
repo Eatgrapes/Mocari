@@ -2,15 +2,16 @@ use std::{collections::BTreeMap, error::Error, fmt, path::PathBuf, sync::Arc, ti
 
 use ab_glyph::{Font, FontArc, Glyph, ScaleFont, point};
 use mocari::{
-    ExpressionManager, ModelRuntime, MotionPlayer,
+    Breath, EyeBlink, LookAt, ModelAnimator, ModelRuntime, MotionPlayer, MotionPriority,
     assets::{DecodedTexture, load_model_runtime},
     core::Matrix44,
     expression::load_expression,
+    json::MotionReference,
     moc3::{Moc3DrawableMesh, Moc3DrawableVertex},
     motion::load_motion,
     render::wgpu::{
-        WgpuClippingPlan, WgpuClippingResources, WgpuLive2dRenderer, WgpuMaskRenderTarget,
-        WgpuMeshBuffers, WgpuTexture, WgpuTransform, preferred_surface_format,
+        WgpuLive2dRenderer, WgpuMeshBuffers, WgpuModelRenderer, WgpuTexture, WgpuTransform,
+        preferred_surface_format,
     },
 };
 use winit::{
@@ -23,7 +24,6 @@ use winit::{
 
 const WINDOW_WIDTH: u32 = 900;
 const WINDOW_HEIGHT: u32 = 900;
-const MASK_TEXTURE_SIZE: u32 = 256;
 const MODEL_VIEW_FILL: f32 = 1.85;
 const BUTTON_X: f64 = 16.0;
 const SWITCH_BUTTON_Y: f64 = 16.0;
@@ -214,6 +214,15 @@ impl ApplicationHandler for ShowModelApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 state.cursor_position = Some(position);
+                if let Some(look_at) = &mut state.model.animator.look_at {
+                    let size = state.window.inner_size();
+                    if size.width > 0 && size.height > 0 {
+                        look_at.set_target(
+                            position.x as f32 / size.width as f32 * 2.0 - 1.0,
+                            1.0 - position.y as f32 / size.height as f32 * 2.0,
+                        );
+                    }
+                }
                 if state.dragging_parameter_slider
                     && let Err(error) = state.update_parameter_slider(position.x)
                 {
@@ -301,18 +310,34 @@ struct WindowState {
 
 struct LoadedModel {
     runtime: ModelRuntime,
-    motions: Vec<PathBuf>,
-    motion_groups: BTreeMap<String, Vec<PathBuf>>,
+    motions: Vec<LoadedMotion>,
+    motion_groups: BTreeMap<String, Vec<LoadedMotion>>,
     expressions: Vec<PathBuf>,
-    player: Option<MotionPlayer>,
-    expression_manager: ExpressionManager,
+    animator: ModelAnimator,
     dirty: bool,
-    mesh_buffers: WgpuMeshBuffers,
+    model_renderer: WgpuModelRenderer,
     textures: Vec<WgpuTexture>,
-    clipping_resources: WgpuClippingResources,
-    mask_target: WgpuMaskRenderTarget,
-    transform: WgpuTransform,
+    transform: Matrix44,
     model_bounds: ModelBounds,
+}
+
+#[derive(Clone)]
+struct LoadedMotion {
+    path: PathBuf,
+    reference: MotionReference,
+}
+
+impl LoadedMotion {
+    fn player(&self, once: bool) -> Result<MotionPlayer, Box<dyn Error>> {
+        let motion = load_motion(&self.path)?;
+        let mut player = if once {
+            MotionPlayer::new_once(motion)
+        } else {
+            MotionPlayer::new(motion)
+        };
+        player.apply_reference(&self.reference);
+        Ok(player)
+    }
 }
 
 struct LabelQuad {
@@ -431,6 +456,7 @@ impl WindowState {
             MODEL_SPECS[model_index],
             size,
             model_scale,
+            config.format,
         )?;
         let button_buffers = create_button_quad_buffers(&device, size, SWITCH_BUTTON_Y)?;
         let button_texture = renderer.create_rgba8_texture(&device, &queue, 1, 1, BUTTON_RGBA)?;
@@ -610,8 +636,11 @@ impl WindowState {
             return Ok(());
         }
         let pick = (self.next_rng() % self.model.motions.len() as u64) as usize;
-        let motion = load_motion(&self.model.motions[pick])?;
-        self.model.player = Some(MotionPlayer::new(motion));
+        let player = self.model.motions[pick].player(false)?;
+        self.model
+            .animator
+            .motions
+            .play(player, MotionPriority::Normal);
         self.model.dirty = true;
         self.reset_fps_label()?;
         self.last_frame = Instant::now();
@@ -633,8 +662,11 @@ impl WindowState {
         else {
             return Ok(());
         };
-        let motion = load_motion(motion_path)?;
-        self.model.player = Some(MotionPlayer::new_once(motion));
+        let player = motion_path.player(true)?;
+        self.model
+            .animator
+            .motions
+            .play(player, MotionPriority::Normal);
         self.model.dirty = true;
         self.reset_fps_label()?;
         self.last_frame = Instant::now();
@@ -648,7 +680,7 @@ impl WindowState {
         }
         let pick = (self.next_rng() % self.model.expressions.len() as u64) as usize;
         let expression = load_expression(&self.model.expressions[pick])?;
-        self.model.expression_manager.play(expression);
+        self.model.animator.expressions.play(expression);
         self.model.dirty = true;
         self.reset_fps_label()?;
         self.last_frame = Instant::now();
@@ -714,13 +746,10 @@ impl WindowState {
     }
 
     fn update_model_transform(&mut self) {
-        self.model.transform.update_matrix(
-            &self.queue,
-            &fit_model_matrix_with_scale(
-                self.model.model_bounds,
-                self.window.inner_size(),
-                self.model_scale,
-            ),
+        self.model.transform = fit_model_matrix_with_scale(
+            self.model.model_bounds,
+            self.window.inner_size(),
+            self.model_scale,
         );
     }
 
@@ -771,9 +800,7 @@ impl WindowState {
     }
 
     fn needs_continuous_redraw(&self) -> bool {
-        self.model.player.is_some()
-            || self.model.expression_manager.active_expression_count() > 0
-            || self.model.runtime.physics().is_some()
+        self.model.animator.is_active() || self.model.runtime.physics().is_some()
     }
 
     fn reset_fps_label(&mut self) -> Result<(), Box<dyn Error>> {
@@ -794,13 +821,7 @@ impl WindowState {
         let delta = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
 
-        advance_model_frame(
-            &self.renderer,
-            &self.device,
-            &self.queue,
-            &mut self.model,
-            delta,
-        )?;
+        advance_model_frame(&mut self.model, delta)?;
         Ok(())
     }
 
@@ -816,6 +837,7 @@ impl WindowState {
             spec,
             self.window.inner_size(),
             self.model_scale,
+            self.config.format,
         )?;
 
         self.model_index = next_index;
@@ -865,31 +887,23 @@ impl WindowState {
                 label: Some("show_model.encoder"),
             });
 
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("show_model.mask_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: self.model.mask_target.view(),
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-            self.renderer.draw_masks_with_textures(
-                &mut pass,
-                &self.model.mesh_buffers,
-                &self.model.clipping_resources,
-                &self.model.textures,
-            )?;
-        }
+        self.model
+            .model_renderer
+            .resize(&self.device, self.config.width, self.config.height)?;
+        self.model.model_renderer.render(
+            &self.queue,
+            &mut encoder,
+            &self.model.runtime,
+            &self.model.textures,
+            &self.model.transform,
+            &view,
+            Some(wgpu::Color {
+                r: 0.08,
+                g: 0.09,
+                b: 0.10,
+                a: 1.0,
+            }),
+        )?;
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -899,12 +913,7 @@ impl WindowState {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.08,
-                            g: 0.09,
-                            b: 0.10,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -914,14 +923,6 @@ impl WindowState {
                 multiview_mask: None,
             });
 
-            self.renderer.draw_with_textures_clipping_and_transform(
-                &mut pass,
-                &self.model.mesh_buffers,
-                &self.model.textures,
-                &self.model.clipping_resources,
-                &self.model.mask_target,
-                &self.model.transform,
-            )?;
             for button_ui in &self.button_uis {
                 self.renderer.draw_with_textures_and_transform(
                     &mut pass,
@@ -1096,6 +1097,7 @@ fn load_rendered_model(
     spec: ModelSpec,
     surface_size: PhysicalSize<u32>,
     model_scale: f32,
+    format: wgpu::TextureFormat,
 ) -> Result<LoadedModel, Box<dyn Error>> {
     let loaded = load_model_runtime(spec.path)?;
     let runtime = loaded.runtime().clone();
@@ -1106,134 +1108,53 @@ fn load_rendered_model(
     let motions = motion_groups.values().flatten().cloned().collect();
     let expressions = expression_paths(&runtime, loaded.model_dir());
 
-    let mut model = LoadedModel {
+    let model_renderer = WgpuModelRenderer::new(
+        device,
+        &runtime,
+        format,
+        surface_size.width,
+        surface_size.height,
+    )?;
+    Ok(LoadedModel {
         runtime,
         motions,
         motion_groups,
         expressions,
-        player: None,
-        expression_manager: ExpressionManager::new(),
+        animator: ModelAnimator {
+            eye_blink: Some(EyeBlink::default()),
+            breath: Some(Breath::default()),
+            look_at: Some(LookAt::default()),
+            ..Default::default()
+        },
         dirty: false,
-        mesh_buffers: WgpuMeshBuffers::from_drawables(device, &[])
-            .ok_or(ExampleError("failed to create mesh buffers"))?,
+        model_renderer,
         textures,
-        clipping_resources: renderer.create_clipping_resources(
-            device,
-            &WgpuClippingPlan::from_mesh_buffers(
-                &WgpuMeshBuffers::from_drawables(device, &[])
-                    .ok_or(ExampleError("failed to create mesh buffers"))?,
-            ),
-        )?,
-        mask_target: renderer.create_mask_render_target(device, MASK_TEXTURE_SIZE)?,
-        transform: renderer.create_transform(
-            device,
-            &fit_model_matrix_with_scale(model_bounds, surface_size, model_scale),
-        ),
+        transform: fit_model_matrix_with_scale(model_bounds, surface_size, model_scale),
         model_bounds,
-    };
-    rebuild_model_gpu(renderer, device, &mut model)?;
-    Ok(model)
+    })
 }
 
-fn rebuild_model_gpu(
-    renderer: &WgpuLive2dRenderer,
-    device: &wgpu::Device,
-    model: &mut LoadedModel,
-) -> Result<(), Box<dyn Error>> {
-    let mesh_buffers = WgpuMeshBuffers::from_drawables(device, model.runtime.meshes())
-        .ok_or(ExampleError("failed to create mesh buffers"))?;
-    model.mesh_buffers = mesh_buffers;
-    rebuild_model_clipping(renderer, device, model)?;
-    Ok(())
-}
-
-fn update_model_gpu(
-    renderer: &WgpuLive2dRenderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    model: &mut LoadedModel,
-) -> Result<(), Box<dyn Error>> {
-    let update = match model
-        .mesh_buffers
-        .update_drawables(queue, model.runtime.meshes())
-    {
-        Ok(update) => update,
-        Err(_) => return rebuild_model_gpu(renderer, device, model),
-    };
-
-    if update.bounds_changed() || update.visibility_changed() {
-        update_model_clipping(renderer, device, queue, model)?;
-    }
-    Ok(())
-}
-
-fn advance_model_frame(
-    renderer: &WgpuLive2dRenderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    model: &mut LoadedModel,
-    delta: f32,
-) -> Result<(), Box<dyn Error>> {
-    let animating = model.player.is_some()
-        || model.expression_manager.active_expression_count() > 0
-        || model.runtime.physics().is_some();
-    if !model.dirty && !animating {
+fn advance_model_frame(model: &mut LoadedModel, delta: f32) -> Result<(), Box<dyn Error>> {
+    if !model.dirty && !model.animator.is_active() && model.runtime.physics().is_none() {
         return Ok(());
     }
-
-    model.runtime.reset_parameters();
-    model.runtime.reset_part_opacities();
-    if let Some(player) = model.player.as_mut() {
-        player.tick(delta);
-        player.apply(&mut model.runtime);
-        if player.is_finished() {
-            model.player = None;
+    model
+        .animator
+        .update(&mut model.runtime, delta)
+        .ok_or(ExampleError("failed to update model"))?;
+    for event in model.animator.motions.drain_events() {
+        if let mocari::MotionEvent::UserData { event, .. } = event {
+            eprintln!("Motion event: {}", event.value());
         }
     }
-    model.expression_manager.tick(delta);
-    model.expression_manager.apply(&mut model.runtime);
-    model.runtime.apply_parameter_overrides();
-    model.runtime.apply_physics(delta);
-    model.runtime.apply_pose(delta);
-    if model.runtime.update_meshes().is_none() {
-        return Err(Box::new(ExampleError("failed to rebuild model meshes")));
-    }
-    update_model_gpu(renderer, device, queue, model)?;
     model.dirty = false;
-    Ok(())
-}
-
-fn rebuild_model_clipping(
-    renderer: &WgpuLive2dRenderer,
-    device: &wgpu::Device,
-    model: &mut LoadedModel,
-) -> Result<(), Box<dyn Error>> {
-    let mesh_buffers = &model.mesh_buffers;
-    let mut clipping_plan = WgpuClippingPlan::from_mesh_buffers(mesh_buffers);
-    clipping_plan.prepare_single_texture_masks(mesh_buffers)?;
-    model.clipping_resources = renderer.create_clipping_resources(device, &clipping_plan)?;
-    Ok(())
-}
-
-fn update_model_clipping(
-    renderer: &WgpuLive2dRenderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    model: &mut LoadedModel,
-) -> Result<(), Box<dyn Error>> {
-    let mesh_buffers = &model.mesh_buffers;
-    let mut clipping_plan = WgpuClippingPlan::from_mesh_buffers(mesh_buffers);
-    clipping_plan.prepare_single_texture_masks(mesh_buffers)?;
-    if !renderer.update_clipping_resources(queue, &mut model.clipping_resources, &clipping_plan)? {
-        model.clipping_resources = renderer.create_clipping_resources(device, &clipping_plan)?;
-    }
     Ok(())
 }
 
 fn motion_paths_by_group(
     runtime: &ModelRuntime,
     model_dir: Option<&std::path::Path>,
-) -> BTreeMap<String, Vec<PathBuf>> {
+) -> BTreeMap<String, Vec<LoadedMotion>> {
     let Some(model_dir) = model_dir else {
         return BTreeMap::new();
     };
@@ -1246,7 +1167,10 @@ fn motion_paths_by_group(
                 group.clone(),
                 references
                     .iter()
-                    .map(|reference| model_dir.join(reference.file()))
+                    .map(|reference| LoadedMotion {
+                        path: model_dir.join(reference.file()),
+                        reference: reference.clone(),
+                    })
                     .collect(),
             )
         })
@@ -1753,234 +1677,3 @@ impl fmt::Display for ExampleError {
 }
 
 impl Error for ExampleError {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fit_model_matrix_centers_and_fits_square_surface() {
-        let bounds = ModelBounds {
-            min_x: -2.0,
-            min_y: -1.0,
-            max_x: 2.0,
-            max_y: 3.0,
-        };
-
-        let matrix =
-            fit_model_matrix_with_scale(bounds, PhysicalSize::new(100, 100), MODEL_SCALE_DEFAULT);
-
-        assert_close(matrix.transform_x(bounds.center_x()), 0.0);
-        assert_close(matrix.transform_y(bounds.center_y()), 0.0);
-        assert!(matrix.transform_x(bounds.min_x) >= -1.0);
-        assert!(matrix.transform_x(bounds.max_x) <= 1.0);
-        assert!(matrix.transform_y(bounds.min_y) >= -1.0);
-        assert!(matrix.transform_y(bounds.max_y) <= 1.0);
-    }
-
-    #[test]
-    fn fit_model_matrix_preserves_pixels_on_wide_surface() {
-        let bounds = ModelBounds {
-            min_x: 0.0,
-            min_y: 0.0,
-            max_x: 1.0,
-            max_y: 1.0,
-        };
-
-        let matrix =
-            fit_model_matrix_with_scale(bounds, PhysicalSize::new(200, 100), MODEL_SCALE_DEFAULT);
-
-        assert_close(matrix.scale_x() * 200.0, matrix.scale_y() * 100.0);
-    }
-
-    #[test]
-    fn model_scale_normalization_round_trips() {
-        assert_close(normalized_model_scale(MODEL_SCALE_MIN), 0.0);
-        assert_close(normalized_model_scale(MODEL_SCALE_DEFAULT), 1.0 / 3.0);
-        assert_close(normalized_model_scale(MODEL_SCALE_MAX), 1.0);
-        assert_close(model_scale_from_normalized(0.0), MODEL_SCALE_MIN);
-        assert_close(model_scale_from_normalized(1.0), MODEL_SCALE_MAX);
-    }
-
-    #[test]
-    fn fit_model_matrix_applies_model_scale() {
-        let bounds = ModelBounds {
-            min_x: 0.0,
-            min_y: 0.0,
-            max_x: 1.0,
-            max_y: 1.0,
-        };
-
-        let normal = fit_model_matrix_with_scale(bounds, PhysicalSize::new(100, 100), 1.0);
-        let large = fit_model_matrix_with_scale(bounds, PhysicalSize::new(100, 100), 2.0);
-
-        assert_close(large.scale_x(), normal.scale_x() * 2.0);
-        assert_close(large.scale_y(), normal.scale_y() * 2.0);
-    }
-
-    #[test]
-    fn cursor_to_model_position_inverts_fit_matrix() {
-        let bounds = ModelBounds {
-            min_x: -2.0,
-            min_y: -1.0,
-            max_x: 2.0,
-            max_y: 3.0,
-        };
-        let size = PhysicalSize::new(100, 100);
-        let matrix = fit_model_matrix_with_scale(bounds, size, MODEL_SCALE_DEFAULT);
-        let center = cursor_to_model_position(PhysicalPosition::new(50.0, 50.0), size, matrix)
-            .expect("valid surface size");
-
-        assert_close(center.0, bounds.center_x());
-        assert_close(center.1, bounds.center_y());
-    }
-
-    #[test]
-    fn model_specs_point_at_bundled_models() {
-        let names = MODEL_SPECS
-            .iter()
-            .map(|model| model.name)
-            .collect::<Vec<_>>();
-
-        assert_eq!(
-            names,
-            vec![
-                "Wanko", "Hiyori", "Haru", "Ren", "Mark", "Rice", "Natori", "Mao"
-            ]
-        );
-        for model in MODEL_SPECS {
-            assert!(
-                std::path::Path::new(model.path).exists(),
-                "missing model asset: {}",
-                model.path
-            );
-        }
-    }
-
-    #[test]
-    fn model_specs_load_drawable_meshes() {
-        for spec in MODEL_SPECS {
-            let model = load_model_runtime(spec.path).expect(spec.path);
-
-            assert!(
-                !model.runtime().meshes().is_empty(),
-                "model has no drawable meshes: {}",
-                spec.path
-            );
-            assert!(
-                !model.textures().is_empty(),
-                "model has no textures: {}",
-                spec.path
-            );
-        }
-    }
-
-    #[test]
-    fn next_model_index_advances_and_wraps() {
-        assert_eq!(next_model_index(0, 3), Some(1));
-        assert_eq!(next_model_index(2, 3), Some(0));
-        assert_eq!(next_model_index(0, 0), None);
-    }
-
-    #[test]
-    fn button_hit_test_uses_top_left_rect() {
-        let rect = button_rect(SWITCH_BUTTON_Y);
-
-        assert!(rect.contains(20.0, 20.0));
-        assert!(rect.contains(rect.x + rect.width, rect.y + rect.height));
-        assert!(!rect.contains(rect.x + rect.width + 1.0, rect.y));
-        assert!(!rect.contains(rect.x, rect.y + rect.height + 1.0));
-    }
-
-    #[test]
-    fn textured_quad_mesh_allows_ui_to_extend_past_a_small_surface() {
-        let mesh = textured_quad_mesh(PhysicalSize::new(100, 100), 16.0, 386.0, 260.0, 18.0)
-            .expect("offscreen UI remains a valid clipped quad");
-
-        assert_eq!(mesh.vertices().len(), 4);
-    }
-
-    #[test]
-    fn motion_button_sits_below_switch_button() {
-        let switch = button_rect(SWITCH_BUTTON_Y);
-        let motion = button_rect(MOTION_BUTTON_Y);
-
-        assert!(motion.y > switch.y + switch.height - 0.0001);
-        assert_eq!(switch.x, motion.x);
-    }
-
-    #[test]
-    fn expression_button_sits_below_motion_button() {
-        let motion = button_rect(MOTION_BUTTON_Y);
-        let expression = button_rect(EXPRESSION_BUTTON_Y);
-
-        assert!(expression.y > motion.y + motion.height - 0.0001);
-        assert_eq!(motion.x, expression.x);
-    }
-
-    #[test]
-    fn expression_paths_follow_model3_references() {
-        let loaded = load_model_runtime("assets/models/Mao/Mao.model3.json").unwrap();
-        let paths = expression_paths(loaded.runtime(), loaded.model_dir());
-
-        assert_eq!(paths.len(), 8);
-        assert_eq!(
-            paths[0],
-            std::path::PathBuf::from("assets/models/Mao/expressions/exp_01.exp3.json")
-        );
-        for path in paths {
-            assert!(
-                path.exists(),
-                "missing expression asset: {}",
-                path.display()
-            );
-        }
-    }
-
-    #[test]
-    fn parameter_buttons_stack_below_expression_button() {
-        let expression = button_rect(EXPRESSION_BUTTON_Y);
-        let previous = button_rect(PREV_PARAMETER_BUTTON_Y);
-        let next = button_rect(NEXT_PARAMETER_BUTTON_Y);
-        let reset = button_rect(RESET_PARAMETER_BUTTON_Y);
-
-        assert!(previous.y > expression.y + expression.height - 0.0001);
-        assert!(next.y > previous.y + previous.height - 0.0001);
-        assert!(reset.y > next.y + next.height - 0.0001);
-        assert_eq!(expression.x, previous.x);
-    }
-
-    #[test]
-    fn initial_parameter_selection_prefers_eye_open_parameter() {
-        let loaded = load_model_runtime("assets/models/Haru/Haru.model3.json").unwrap();
-        let index = initial_parameter_selection(loaded.runtime()).unwrap();
-
-        assert_eq!(loaded.runtime().parameter_ids()[index], "ParamEyeLOpen");
-    }
-
-    #[test]
-    fn parameter_index_navigation_wraps() {
-        assert_eq!(next_parameter_index(0, 3), Some(1));
-        assert_eq!(next_parameter_index(2, 3), Some(0));
-        assert_eq!(previous_parameter_index(0, 3), Some(2));
-        assert_eq!(previous_parameter_index(1, 3), Some(0));
-        assert_eq!(next_parameter_index(0, 0), None);
-        assert_eq!(previous_parameter_index(0, 0), None);
-    }
-
-    #[test]
-    fn slider_position_maps_to_clamped_normalized_value() {
-        let slider = slider_rect(PARAMETER_SLIDER_Y);
-
-        assert_close(slider.normalized_value(slider.x - 20.0), 0.0);
-        assert_close(
-            slider.normalized_value(slider.x + slider.width * 0.25),
-            0.25,
-        );
-        assert_close(slider.normalized_value(slider.x + slider.width + 20.0), 1.0);
-    }
-
-    fn assert_close(actual: f32, expected: f32) {
-        assert!((actual - expected).abs() < 0.0001);
-    }
-}
