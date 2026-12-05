@@ -25,6 +25,27 @@ pub enum WgpuRenderError {
 }
 
 impl WgpuLive2dRenderer {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_drawable(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        drawable: &super::WgpuDrawableBuffers,
+        texture: &wgpu::BindGroup,
+        transform: &WgpuTransform,
+        clipping: Option<(&wgpu::BindGroup, &super::WgpuClipParams)>,
+        mode: crate::moc3::Moc3DrawableBlendMode,
+    ) {
+        if let Some((mask, params)) = clipping {
+            pass.set_pipeline(self.masked_pipeline_for_blend_mode(mode));
+            pass.set_bind_group(2, mask, &[]);
+            pass.set_bind_group(3, params.bind_group(), &[]);
+        } else {
+            pass.set_pipeline(self.pipeline_for_blend_mode(mode));
+        }
+        pass.set_bind_group(0, texture, &[]);
+        pass.set_bind_group(1, transform.bind_group(), &[]);
+        draw_geometry(pass, drawable);
+    }
     pub fn draw(
         &self,
         render_pass: &mut wgpu::RenderPass<'_>,
@@ -168,13 +189,14 @@ impl WgpuLive2dRenderer {
             }
             let texture_bind_group = bind_group_for_texture(drawable.texture_index())?;
 
-            render_pass.set_pipeline(self.pipeline_for_blend_mode(drawable.blend_mode()));
-            render_pass.set_bind_group(0, texture_bind_group, &[]);
-            render_pass.set_bind_group(1, transform.bind_group(), &[]);
-            render_pass.set_vertex_buffer(0, drawable.vertex_buffer().slice(..));
-            render_pass
-                .set_index_buffer(drawable.index_buffer().slice(..), wgpu::IndexFormat::Uint16);
-            render_pass.draw_indexed(0..drawable.index_count(), 0, 0..1);
+            self.draw_drawable(
+                render_pass,
+                drawable,
+                texture_bind_group,
+                transform,
+                None,
+                drawable.blend_mode(),
+            );
             drawn += 1;
         }
 
@@ -204,10 +226,7 @@ impl WgpuLive2dRenderer {
                 render_pass.set_bind_group(0, texture_bind_group, &[]);
                 render_pass.set_bind_group(1, context.mask_transform().bind_group(), &[]);
                 render_pass.set_bind_group(2, context.mask_params().bind_group(), &[]);
-                render_pass.set_vertex_buffer(0, drawable.vertex_buffer().slice(..));
-                render_pass
-                    .set_index_buffer(drawable.index_buffer().slice(..), wgpu::IndexFormat::Uint16);
-                render_pass.draw_indexed(0..drawable.index_count(), 0, 0..1);
+                draw_geometry(render_pass, drawable);
                 drawn += 1;
             }
         }
@@ -235,31 +254,36 @@ impl WgpuLive2dRenderer {
             }
             let texture_bind_group = bind_group_for_texture(drawable.texture_index())?;
 
-            if drawable.masks().is_empty() {
-                render_pass.set_pipeline(self.pipeline_for_blend_mode(drawable.blend_mode()));
-                render_pass.set_bind_group(0, texture_bind_group, &[]);
-                render_pass.set_bind_group(1, transform.bind_group(), &[]);
+            let clipping = if drawable.masks().is_empty() {
+                None
             } else {
                 let context = clipping_resources
                     .context_for_drawable(drawable_index)
                     .ok_or(WgpuRenderError::MissingClippingContext { drawable_index })?;
-                render_pass
-                    .set_pipeline(self.masked_pipeline_for_blend_mode(drawable.blend_mode()));
-                render_pass.set_bind_group(0, texture_bind_group, &[]);
-                render_pass.set_bind_group(1, transform.bind_group(), &[]);
-                render_pass.set_bind_group(2, mask_bind_group, &[]);
-                render_pass.set_bind_group(3, context.clip_params().bind_group(), &[]);
-            }
-
-            render_pass.set_vertex_buffer(0, drawable.vertex_buffer().slice(..));
-            render_pass
-                .set_index_buffer(drawable.index_buffer().slice(..), wgpu::IndexFormat::Uint16);
-            render_pass.draw_indexed(0..drawable.index_count(), 0, 0..1);
+                Some((mask_bind_group, context.clip_params()))
+            };
+            self.draw_drawable(
+                render_pass,
+                drawable,
+                texture_bind_group,
+                transform,
+                clipping,
+                drawable.blend_mode(),
+            );
             drawn += 1;
         }
 
         Ok(drawn)
     }
+}
+
+pub(super) fn draw_geometry(
+    pass: &mut wgpu::RenderPass<'_>,
+    drawable: &super::WgpuDrawableBuffers,
+) {
+    pass.set_vertex_buffer(0, drawable.vertex_buffer().slice(..));
+    pass.set_index_buffer(drawable.index_buffer().slice(..), wgpu::IndexFormat::Uint16);
+    pass.draw_indexed(0..drawable.index_count(), 0, 0..1);
 }
 
 fn texture_bind_group_at(

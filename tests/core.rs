@@ -86,6 +86,16 @@ mod math {
         assert_eq!(matrix.transform_y(2.0), 2.0);
         assert_eq!(matrix.invert_transform_x(20.0), 5.0);
         assert_eq!(matrix.invert_transform_y(2.0), 2.0);
+        let rotated = Matrix44::from_array([
+            0.0, 2.0, 0.0, 0.0, -3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, -4.0, 0.0, 1.0,
+        ]);
+        let inverse = rotated.inverse().unwrap();
+        let product = Matrix44::multiply(rotated.as_slice(), inverse.as_slice());
+        for (actual, expected) in product.iter().zip(Matrix44::identity().as_slice()) {
+            assert!((actual - expected).abs() < 0.00001);
+        }
+        matrix.scale(0.0, 1.0);
+        assert!(matrix.inverse().is_none());
     }
 
     #[test]

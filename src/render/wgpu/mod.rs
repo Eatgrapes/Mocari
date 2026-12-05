@@ -7,7 +7,9 @@
 
 mod buffers;
 mod clipping;
+mod composite;
 mod draw;
+mod model;
 mod pipeline;
 mod texture;
 
@@ -29,6 +31,7 @@ pub use clipping::{
     WgpuClippingPlan, WgpuClippingResources, WgpuMaskRenderTarget, WgpuPreparedClippingContext,
 };
 pub use draw::WgpuRenderError;
+pub use model::{WgpuModelRenderError, WgpuModelRenderer, WgpuModelRendererOptions};
 pub use pipeline::{
     live2d_blend_state, live2d_masked_wgsl_source, live2d_wgsl_source, mask_wgsl_source,
     preferred_surface_format, wgpu_mask_blend_state,

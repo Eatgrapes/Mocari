@@ -44,6 +44,7 @@ pub fn drawable_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
 
 #[derive(Debug)]
 pub struct WgpuDrawableBuffers {
+    vertex_revision: usize,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     vertex_count: u32,
@@ -115,6 +116,7 @@ impl WgpuDrawableBuffers {
 pub struct WgpuMeshBuffers {
     drawables: Vec<WgpuDrawableBuffers>,
     draw_order_indices: Vec<usize>,
+    vertex_scratch: Vec<u8>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -193,6 +195,7 @@ impl WgpuMeshBuffers {
         Some(Self {
             drawables,
             draw_order_indices,
+            vertex_scratch: Vec::new(),
         })
     }
 
@@ -231,35 +234,44 @@ impl WgpuMeshBuffers {
         }
 
         for (drawable_index, (drawable, mesh)) in self.drawables.iter().zip(meshes).enumerate() {
-            validate_drawable_update(drawable_index, drawable, mesh)?;
+            if drawable.vertex_revision != mesh.vertex_revision() {
+                validate_drawable_update(drawable_index, drawable, mesh)?;
+            }
         }
 
-        let mut vertex_bytes = Vec::new();
+        let vertex_bytes = &mut self.vertex_scratch;
         let mut uploads = 0;
         let mut bounds_changed = false;
         let mut visibility_changed = false;
+        let mut order_changed = false;
         for (drawable, mesh) in self.drawables.iter_mut().zip(meshes) {
-            if renderer_vertex_data_changed(drawable, mesh) {
-                encode_vertices_from_drawable(mesh, &mut vertex_bytes);
+            let vertices_changed = drawable.vertex_revision != mesh.vertex_revision();
+            if vertices_changed && renderer_vertex_data_changed(drawable, mesh) {
+                encode_vertices_from_drawable(mesh, vertex_bytes);
                 if !vertex_bytes.is_empty() {
-                    queue.write_buffer(&drawable.vertex_buffer, 0, &vertex_bytes);
+                    queue.write_buffer(&drawable.vertex_buffer, 0, vertex_bytes);
                     drawable.vertex_bytes.clear();
-                    drawable.vertex_bytes.extend_from_slice(&vertex_bytes);
+                    drawable.vertex_bytes.extend_from_slice(vertex_bytes);
                     uploads += 1;
                 }
             }
             let was_visible = drawable.is_visible();
-            let info = DrawableInfo::from_mesh(mesh);
-            let is_visible = !drawable.is_empty() && info.is_visible();
-            bounds_changed |= drawable.info.bounds() != info.bounds();
-            visibility_changed |= was_visible != is_visible;
-            drawable.info = info;
+            let old_bounds = drawable.info.bounds();
+            order_changed |= crate::core::draw_order_from_raw(drawable.draw_order())
+                != crate::core::draw_order_from_raw(mesh.draw_order())
+                || drawable.render_order() != mesh.render_order();
+            drawable.info.update(mesh, vertices_changed);
+            bounds_changed |= old_bounds != drawable.info.bounds();
+            visibility_changed |= was_visible != drawable.is_visible();
+            drawable.vertex_revision = mesh.vertex_revision();
         }
-        self.draw_order_indices = draw_order_indices_from(
-            self.drawables.len(),
-            |index| self.drawables[index].draw_order(),
-            |index| self.drawables[index].render_order(),
-        );
+        if order_changed {
+            self.draw_order_indices = draw_order_indices_from(
+                self.drawables.len(),
+                |index| self.drawables[index].draw_order(),
+                |index| self.drawables[index].render_order(),
+            );
+        }
 
         Ok(WgpuMeshUpdate {
             uploaded_drawables: uploads,
@@ -379,6 +391,7 @@ pub fn create_wgpu_drawable_buffers(
     });
 
     Some(WgpuDrawableBuffers {
+        vertex_revision: mesh.vertex_revision(),
         vertex_buffer,
         index_buffer,
         vertex_count,

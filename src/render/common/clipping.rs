@@ -21,6 +21,15 @@ pub struct DrawableInfo {
 }
 
 impl DrawableInfo {
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn update(&mut self, mesh: &Moc3DrawableMesh, vertices_changed: bool) {
+        self.opacity = mesh.opacity();
+        self.draw_order = mesh.draw_order();
+        self.render_order = mesh.render_order();
+        if vertices_changed {
+            self.bounds = drawable_vertex_bounds(mesh.vertices());
+        }
+    }
     /// Creates render metadata from a runtime drawable mesh.
     pub fn from_mesh(mesh: &Moc3DrawableMesh) -> Self {
         let masks = Arc::<[i32]>::from(mesh.masks());
@@ -253,7 +262,7 @@ impl ClippingRect {
         self.height
     }
 
-    fn expanded(self, margin_ratio: f32) -> Self {
+    pub(crate) fn expanded(self, margin_ratio: f32) -> Self {
         let margin_x = self.width * margin_ratio;
         let margin_y = self.height * margin_ratio;
         Self::new(
@@ -264,7 +273,7 @@ impl ClippingRect {
         )
     }
 
-    fn union(self, other: Self) -> Self {
+    pub(crate) fn union(self, other: Self) -> Self {
         let min_x = self.x.min(other.x);
         let min_y = self.y.min(other.y);
         let max_x = (self.x + self.width).max(other.x + other.width);
@@ -276,6 +285,7 @@ impl ClippingRect {
 #[derive(Debug, Copy, Clone, PartialEq)]
 /// Assigned location of one clipping context inside a mask texture.
 pub struct ClippingLayout {
+    texture_index: usize,
     channel: MaskChannel,
     bounds: ClippingRect,
 }
@@ -283,7 +293,15 @@ pub struct ClippingLayout {
 impl ClippingLayout {
     /// Creates a layout from a channel and normalized texture bounds.
     pub fn new(channel: MaskChannel, bounds: ClippingRect) -> Self {
-        Self { channel, bounds }
+        Self {
+            channel,
+            bounds,
+            texture_index: 0,
+        }
+    }
+
+    pub fn texture_index(&self) -> usize {
+        self.texture_index
     }
 
     /// Returns the mask texture channel used by this layout.
@@ -300,6 +318,37 @@ impl ClippingLayout {
     pub fn bounds(&self) -> ClippingRect {
         self.bounds
     }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum MaskLayoutMode {
+    #[default]
+    Atlas,
+    HighPrecision,
+}
+
+/// Packs mask contexts into as many textures as needed.
+pub fn pack_clipping_layouts(count: usize, mode: MaskLayoutMode) -> Vec<ClippingLayout> {
+    let capacity = if mode == MaskLayoutMode::HighPrecision {
+        1
+    } else {
+        36
+    };
+    let mut layouts = Vec::with_capacity(count);
+    for page in 0..count.div_ceil(capacity) {
+        let page_count = (count - page * capacity).min(capacity);
+        for channel in 0..4 {
+            let channel_count = page_count / 4 + usize::from(channel < page_count % 4);
+            for cell in 0..channel_count {
+                layouts.push(ClippingLayout {
+                    texture_index: page,
+                    channel: MaskChannel::from_index(channel).expect("RGBA channel"),
+                    bounds: clipping_layout_bounds(cell, channel_count),
+                });
+            }
+        }
+    }
+    layouts
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -447,21 +496,11 @@ impl ClippingPlan {
             });
         }
 
-        let div = using_clip_count / 4;
-        let rem = using_clip_count % 4;
-        let mut context_index = 0;
-
-        for channel_index in 0..4 {
-            let layout_count = div + usize::from(channel_index < rem);
-            let channel = MaskChannel::from_index(channel_index).expect("valid RGBA channel");
-
-            for layout_index in 0..layout_count {
-                self.contexts[context_index].layout = Some(ClippingLayout::new(
-                    channel,
-                    clipping_layout_bounds(layout_index, layout_count),
-                ));
-                context_index += 1;
-            }
+        for (context, layout) in self.contexts.iter_mut().zip(pack_clipping_layouts(
+            using_clip_count,
+            MaskLayoutMode::Atlas,
+        )) {
+            context.layout = Some(layout);
         }
 
         Ok(())
@@ -543,7 +582,10 @@ fn clipped_draw_total_bounds_from(
     Ok(bounds)
 }
 
-fn clipping_matrices(bounds: ClippingRect, layout: ClippingRect) -> Option<(Matrix44, Matrix44)> {
+pub(crate) fn clipping_matrices(
+    bounds: ClippingRect,
+    layout: ClippingRect,
+) -> Option<(Matrix44, Matrix44)> {
     if bounds.width <= 0.0 || bounds.height <= 0.0 {
         return None;
     }

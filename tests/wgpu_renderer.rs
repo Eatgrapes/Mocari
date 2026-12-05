@@ -11,6 +11,65 @@ use mocari::{
 };
 
 #[test]
+fn full_model_renderer_encodes_nested_offscreen_passes() {
+    let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+    for (name, format) in [
+        ("Ren", wgpu::TextureFormat::Rgba8Unorm),
+        ("Haru", wgpu::TextureFormat::Bgra8Unorm),
+    ] {
+        let loaded =
+            mocari::assets::load_model_runtime(format!("assets/models/{name}/{name}.model3.json"))
+                .unwrap();
+        let renderer = WgpuLive2dRenderer::new(&device, format);
+        let textures = loaded
+            .textures()
+            .iter()
+            .map(|texture| {
+                renderer
+                    .create_rgba8_texture(
+                        &device,
+                        &queue,
+                        texture.width(),
+                        texture.height(),
+                        texture.rgba(),
+                    )
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut model_renderer =
+            mocari::render::wgpu::WgpuModelRenderer::new(&device, loaded.runtime(), format, 64, 64)
+                .unwrap();
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        model_renderer
+            .render(
+                &queue,
+                &mut encoder,
+                loaded.runtime(),
+                &textures,
+                &Matrix44::identity(),
+                &view,
+                Some(wgpu::Color::TRANSPARENT),
+            )
+            .unwrap();
+        queue.submit([encoder.finish()]);
+    }
+}
+#[test]
 fn encodes_wgpu_vertices_and_indices() {
     let mesh = Moc3DrawableMesh::from_parts(
         3,

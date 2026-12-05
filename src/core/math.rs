@@ -66,6 +66,55 @@ pub struct Matrix44 {
 }
 
 impl Matrix44 {
+    pub fn from_array(values: [f32; 16]) -> Self {
+        Self { values }
+    }
+
+    /// Returns the inverse, or `None` for singular or non-finite transforms.
+    pub fn inverse(&self) -> Option<Self> {
+        let mut rows = [[0.0f64; 8]; 4];
+        for (row, values) in rows.iter_mut().enumerate() {
+            for (column, value) in values[..4].iter_mut().enumerate() {
+                *value = f64::from(self.values[column * 4 + row]);
+                if !value.is_finite() {
+                    return None;
+                }
+            }
+            values[4 + row] = 1.0;
+        }
+        for column in 0..4 {
+            let pivot = (column..4)
+                .max_by(|&a, &b| rows[a][column].abs().total_cmp(&rows[b][column].abs()))?;
+            if rows[pivot][column] == 0.0 {
+                return None;
+            }
+            rows.swap(column, pivot);
+            let scale = rows[column][column];
+            for value in &mut rows[column] {
+                *value /= scale;
+            }
+            let normalized = rows[column];
+            for (row, values) in rows.iter_mut().enumerate() {
+                if row == column {
+                    continue;
+                }
+                let amount = values[column];
+                for (value, source) in values.iter_mut().zip(normalized) {
+                    *value -= amount * source;
+                }
+            }
+        }
+        let mut values = [0.0; 16];
+        for (row, source) in rows.iter().enumerate() {
+            for column in 0..4 {
+                values[column * 4 + row] = source[column + 4] as f32;
+                if !values[column * 4 + row].is_finite() {
+                    return None;
+                }
+            }
+        }
+        Some(Self::from_array(values))
+    }
     pub fn identity() -> Self {
         Self {
             values: [

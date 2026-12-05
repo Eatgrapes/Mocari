@@ -4,6 +4,22 @@ use mocari::render::common::{
     encode_indices, encode_vertices, encode_vertices_from_drawable, vertices_from_drawable,
 };
 
+#[test]
+fn mask_layouts_page_beyond_thirty_six_contexts() {
+    use mocari::render::common::{MaskLayoutMode, pack_clipping_layouts};
+    let atlas = pack_clipping_layouts(40, MaskLayoutMode::Atlas);
+    assert_eq!(atlas.len(), 40);
+    assert_eq!(atlas[35].texture_index(), 0);
+    assert_eq!(atlas[36].texture_index(), 1);
+    let precise = pack_clipping_layouts(40, MaskLayoutMode::HighPrecision);
+    assert_eq!(precise[39].texture_index(), 39);
+    assert!(
+        precise
+            .iter()
+            .all(|layout| layout.bounds().width() == 1.0 && layout.bounds().height() == 1.0)
+    );
+}
+
 fn infos(meshes: &[Moc3DrawableMesh]) -> Vec<DrawableInfo> {
     meshes.iter().map(DrawableInfo::from_mesh).collect()
 }
