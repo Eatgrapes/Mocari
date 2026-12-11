@@ -693,14 +693,16 @@ fn evaluate_setting(
         let Some(parameter_index) = output.parameter_index else {
             continue;
         };
-        let Some((value, (&minimum, &maximum))) = parameter_cache.get_mut(parameter_index).zip(
-            parameter_minimum_values
-                .get(parameter_index)
-                .zip(parameter_maximum_values.get(parameter_index)),
-        ) else {
+        let Some((parameter_value, (&minimum, &maximum))) =
+            parameter_cache.get_mut(parameter_index).zip(
+                parameter_minimum_values
+                    .get(parameter_index)
+                    .zip(parameter_maximum_values.get(parameter_index)),
+            )
+        else {
             continue;
         };
-        update_output_parameter(value, minimum, maximum, *value, output);
+        update_output_parameter(parameter_value, minimum, maximum, value, output);
     }
 }
 
