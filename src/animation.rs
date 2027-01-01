@@ -2,6 +2,15 @@
 
 use crate::{ExpressionManager, ModelRuntime, MotionManager};
 
+/// Resolves the first available candidate parameter id, preferring Cubism 5
+/// PascalCase ids over legacy `PARAM_*` names.
+fn resolve_parameter_id<'a>(parameter_ids: &[String], candidates: &[&'a str]) -> Option<&'a str> {
+    candidates
+        .iter()
+        .copied()
+        .find(|id| parameter_ids.iter().any(|parameter| parameter == id))
+}
+
 #[derive(Debug, Clone)]
 pub struct EyeBlink {
     elapsed: f32,
@@ -107,6 +116,42 @@ impl Breath {
         }
     }
 
+    /// Builds breathing from a loaded model's available parameter ids.
+    ///
+    /// Uses the C++ viewer's breath table (head angles X/Y/Z, body angle X and
+    /// breath) and falls back to legacy `PARAM_*` names for models that do not
+    /// use the Cubism 5 PascalCase ids. Parameters the model lacks are skipped.
+    pub fn for_runtime(runtime: &ModelRuntime) -> Self {
+        Self::from_parameter_ids(runtime.parameter_ids())
+    }
+
+    /// Same as [`Breath::for_runtime`] for callers that already hold the id list.
+    pub fn from_parameter_ids(parameter_ids: &[String]) -> Self {
+        const CANDIDATES: &[(&[&str], f32, f32, f32, f32)] = &[
+            (&["ParamAngleX", "PARAM_ANGLE_X"], 0.0, 15.0, 6.5345, 0.5),
+            (&["ParamAngleY", "PARAM_ANGLE_Y"], 0.0, 8.0, 3.5345, 0.5),
+            (&["ParamAngleZ", "PARAM_ANGLE_Z"], 0.0, 10.0, 5.5345, 0.5),
+            (
+                &["ParamBodyAngleX", "PARAM_BODY_ANGLE_X"],
+                0.0,
+                4.0,
+                15.5345,
+                0.5,
+            ),
+            (&["ParamBreath", "PARAM_BREATH"], 0.5, 0.5, 3.2345, 0.5),
+        ];
+        Self::new(
+            CANDIDATES
+                .iter()
+                .filter_map(|(candidates, offset, amplitude, period, weight)| {
+                    resolve_parameter_id(parameter_ids, candidates).map(|id| {
+                        BreathParameter::new(id.to_owned(), *offset, *amplitude, *period, *weight)
+                    })
+                })
+                .collect(),
+        )
+    }
+
     pub fn update(&mut self, runtime: &mut ModelRuntime, delta: f32) {
         self.elapsed += f64::from(valid_delta(delta));
         for parameter in &self.parameters {
@@ -145,6 +190,35 @@ impl Default for LookAt {
 }
 
 impl LookAt {
+    /// Builds look-at bindings from a loaded model's available parameter ids.
+    ///
+    /// Prefers the Cubism 5 PascalCase ids and falls back to legacy `PARAM_*`
+    /// names for each axis; axes the model lacks are skipped.
+    pub fn for_runtime(runtime: &ModelRuntime) -> Self {
+        Self::from_parameter_ids(runtime.parameter_ids())
+    }
+
+    /// Same as [`LookAt::for_runtime`] for callers that already hold the id list.
+    pub fn from_parameter_ids(parameter_ids: &[String]) -> Self {
+        const CANDIDATES: &[(&[&str], [f32; 2])] = &[
+            (&["ParamAngleX", "PARAM_ANGLE_X"], [30.0, 0.0]),
+            (&["ParamAngleY", "PARAM_ANGLE_Y"], [0.0, 30.0]),
+            (&["ParamEyeBallX", "PARAM_EYE_BALL_X"], [1.0, 0.0]),
+            (&["ParamEyeBallY", "PARAM_EYE_BALL_Y"], [0.0, 1.0]),
+        ];
+        let mut look_at = Self::default();
+        look_at.set_bindings(
+            CANDIDATES
+                .iter()
+                .filter_map(|(candidates, scale)| {
+                    resolve_parameter_id(parameter_ids, candidates)
+                        .map(|id| (id.to_owned(), *scale))
+                })
+                .collect(),
+        );
+        look_at
+    }
+
     /// Supplies a normalized target, with positive Y pointing upward.
     pub fn set_target(&mut self, x: f32, y: f32) {
         if x.is_finite() && y.is_finite() {
@@ -261,4 +335,97 @@ fn positive(value: f32, fallback: f32) -> f32 {
 }
 fn valid_delta(delta: f32) -> f32 {
     finite(delta).max(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn look_at_bindings_prefer_standard_ids_and_fall_back_to_legacy() {
+        let legacy = ids(&[
+            "PARAM_ANGLE_X",
+            "PARAM_ANGLE_Y",
+            "PARAM_EYE_BALL_X",
+            "PARAM_EYE_BALL_Y",
+        ]);
+        assert_eq!(
+            LookAt::from_parameter_ids(&legacy).bindings,
+            vec![
+                ("PARAM_ANGLE_X".to_owned(), [30.0, 0.0]),
+                ("PARAM_ANGLE_Y".to_owned(), [0.0, 30.0]),
+                ("PARAM_EYE_BALL_X".to_owned(), [1.0, 0.0]),
+                ("PARAM_EYE_BALL_Y".to_owned(), [0.0, 1.0]),
+            ]
+        );
+        let standard = ids(&["ParamAngleX", "ParamEyeBallX"]);
+        assert_eq!(
+            LookAt::from_parameter_ids(&standard).bindings,
+            vec![
+                ("ParamAngleX".to_owned(), [30.0, 0.0]),
+                ("ParamEyeBallX".to_owned(), [1.0, 0.0]),
+            ]
+        );
+        assert!(LookAt::from_parameter_ids(&[]).bindings.is_empty());
+        assert!(
+            LookAt::from_parameter_ids(&ids(&["ParamHair"]))
+                .bindings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn breath_parameters_use_legacy_ids_when_needed() {
+        let legacy = ids(&[
+            "PARAM_ANGLE_X",
+            "PARAM_ANGLE_Y",
+            "PARAM_ANGLE_Z",
+            "PARAM_BODY_ANGLE_X",
+            "PARAM_BREATH",
+        ]);
+        let breath = Breath::from_parameter_ids(&legacy);
+        let summary: Vec<(&str, f32, f32, f32, f32)> = breath
+            .parameters
+            .iter()
+            .map(|p| (p.id.as_str(), p.offset, p.amplitude, p.period, p.weight))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("PARAM_ANGLE_X", 0.0, 15.0, 6.5345, 0.5),
+                ("PARAM_ANGLE_Y", 0.0, 8.0, 3.5345, 0.5),
+                ("PARAM_ANGLE_Z", 0.0, 10.0, 5.5345, 0.5),
+                ("PARAM_BODY_ANGLE_X", 0.0, 4.0, 15.5345, 0.5),
+                ("PARAM_BREATH", 0.5, 0.5, 3.2345, 0.5),
+            ]
+        );
+        assert!(Breath::from_parameter_ids(&[]).parameters.is_empty());
+    }
+
+    #[test]
+    fn for_runtime_resolves_bindings_from_a_loaded_model() {
+        let model =
+            crate::assets::load_model_runtime("assets/models/Haru/Haru.model3.json").unwrap();
+        let runtime = model.runtime();
+        let look_at = LookAt::for_runtime(runtime);
+        assert_eq!(look_at.bindings.len(), 4);
+        assert!(
+            look_at
+                .bindings
+                .iter()
+                .all(|(id, _)| runtime.parameter_index(id).is_some())
+        );
+        let breath = Breath::for_runtime(runtime);
+        assert_eq!(breath.parameters.len(), 5);
+        assert!(
+            breath
+                .parameters
+                .iter()
+                .all(|parameter| runtime.parameter_index(&parameter.id).is_some())
+        );
+    }
 }
